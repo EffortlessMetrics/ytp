@@ -33,7 +33,7 @@ checks the package metadata and source/wheel construction through
 | --- | --- |
 | Source intent | Video/playlist ambiguity, channel sections, normalization, and invalid inputs. |
 | Managed engine | Activation after validation, failure preserving the current engine, immutable running commands, pins, rollback, offline behavior, and updater races. |
-| Subprocess boundary | Argument vectors, structured events, bounded output, interruption, return status, and artifact checks. |
+| Subprocess boundary | Argument vectors, structured events, bounded output, interruption, return status, and artifact checks; native Windows Job Object tests exercise descendant cleanup and failed assignment. |
 | Actual yt-dlp | Local HTTP media fixtures, acquisition and sidecars, recipes, metadata-only behavior, repeat runs, and end-to-end archive work. |
 | Durable state | Duplicate occurrences, separate acquisition variants, exclusions, interrupted attempts, adoption, repair journals, and path containment. |
 | Verification | Changed-size evidence, checksum baselines and mismatches, independent probe findings, and weaker checks preserving known failures. |
@@ -83,11 +83,13 @@ does not substitute for native execution. Platform jobs also do not establish
 that every browser-cookie backend, removable drive, network share, or console
 host has been exercised.
 
-Live YouTube discovery and acquisition, account-specific access, browser-cookie
-extraction, and native Windows interruption and filesystem behavior require
-their own qualification. Record those as pending unless the exact workflow has
-been run and its result retained. Do not turn a successful metadata request into
-a claim that a full channel archive was acquired or independently verified.
+Live YouTube discovery and acquisition, account-specific access, and
+browser-cookie extraction require their own qualification. Record those as
+pending unless the exact workflow has been run and its result retained. Native
+Windows tests cover process ownership, interruption, and local filesystem
+behavior; consult that candidate's Windows job for their result. Do not turn a
+successful metadata request into a claim that a full channel archive was
+acquired or independently verified.
 
 Before publishing a package release:
 

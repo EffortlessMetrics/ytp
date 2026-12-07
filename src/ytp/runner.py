@@ -14,10 +14,13 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .common import FileLock, YTPError, redact, safe_relative, sanitize_text
 from .sources import SECTIONS, item_from_info, normalize_source
+
+if TYPE_CHECKING:
+    from .windows_job import WindowsJob
 
 
 class RunnerError(YTPError):
@@ -230,68 +233,97 @@ class _ProcessResult:
     timed_out: bool = False
 
 
-def _stop_process(process: subprocess.Popen, *, grace: float = 3.0) -> None:
-    """Interrupt the entire download process group, then bound the wait."""
-    if os.name == "nt" and process.poll() is not None:
-        return
+def _spawn_process(
+    command: Sequence[str], options: dict[str, Any]
+) -> tuple[subprocess.Popen, WindowsJob | None]:
+    """Establish ownership before any Windows child can create descendants."""
+    job = None
+    process = None
     try:
         if os.name == "nt":
-            process.send_signal(signal.CTRL_BREAK_EVENT)
+            from .windows_job import CREATE_SUSPENDED, WindowsJob
+
+            job = WindowsJob()
+            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
         else:
-            os.killpg(process.pid, signal.SIGINT)
+            options["start_new_session"] = True
+        process = subprocess.Popen(list(command), **options)
+        if job is not None:
+            job.assign_and_resume(process.pid)
+        return process, job
+    except BaseException as error:
+        # The process has not resumed if assignment failed. Do not silently
+        # fall back to a download whose descendants cannot be cleaned up.
+        if job is not None:
+            job.close()
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            process.wait(timeout=5)
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+        if isinstance(error, OSError):
+            raise RunnerError(f"Could not start yt-dlp safely: {redact(str(error))}") from error
+        raise
+
+
+def _stop_process(
+    process: subprocess.Popen, *, job: WindowsJob | None = None, grace: float = 3.0
+) -> None:
+    """Interrupt the entire download process group, then bound the wait."""
+    if os.name == "nt":
+        if job is None:
+            raise RunnerError("The Windows download process has no owned Job Object")
+        if process.poll() is None:
+            try:
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+            except OSError, ValueError:
+                pass
+            try:
+                process.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                pass
+        # This remains effective if the leader exited before interruption.
+        # It also handles a parent without a console, where CTRL_BREAK fails.
+        job.close()
+        process.wait(timeout=5)
+        return
+    try:
+        os.killpg(process.pid, signal.SIGINT)
     except OSError, ValueError:
         pass
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
         process.poll()
-        if os.name == "nt":
-            alive = process.returncode is None
-        else:
-            try:
-                os.killpg(process.pid, 0)
-                alive = True
-            except ProcessLookupError:
-                alive = False
+        try:
+            os.killpg(process.pid, 0)
+            alive = True
+        except ProcessLookupError:
+            alive = False
         if not alive:
             return
         time.sleep(0.05)
-    if os.name == "nt":
-        # A detached/no-console parent cannot deliver CTRL_BREAK. taskkill /T
-        # supplies a bounded tree fallback instead of leaving FFmpeg running.
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-        except OSError, subprocess.TimeoutExpired:
-            process.kill()
-    else:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     process.wait(timeout=5)
 
 
 def run_raw(command: Sequence[str]) -> int:
     """Pass a native argument vector and terminal through, retaining cancellation."""
-    options: dict[str, Any] = {}
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        options["start_new_session"] = True
-    try:
-        process = subprocess.Popen(list(command), **options)
-    except OSError as error:
-        raise RunnerError(f"Could not start yt-dlp: {redact(str(error))}") from error
+    process, job = _spawn_process(command, {})
     try:
         return process.wait()
     except KeyboardInterrupt:
-        _stop_process(process)
+        _stop_process(process, job=job)
         return 130
+    finally:
+        if job is not None:
+            job.close()
 
 
 class Runner:
@@ -352,28 +384,34 @@ class Runner:
             "bufsize": 1,
             "cwd": cwd,
         }
-        if os.name == "nt":
-            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            options["start_new_session"] = True
-        try:
-            process = subprocess.Popen([*self.command, *args], **options)
-        except OSError as error:
-            raise RunnerError(f"Could not start yt-dlp: {redact(str(error))}") from error
+        process, job = _spawn_process([*self.command, *args], options)
         messages: queue.Queue = queue.Queue(maxsize=128)
+        stop_readers = threading.Event()
+
+        def send_message(message: tuple) -> None:
+            while not stop_readers.is_set():
+                try:
+                    messages.put(message, timeout=0.1)
+                    return
+                except queue.Full:
+                    pass
 
         def read_pipe(pipe: Any, label: str) -> None:
             try:
-                while chunk := pipe.readline(_MAX_LINE + 1):
+                while not stop_readers.is_set() and (chunk := pipe.readline(_MAX_LINE + 1)):
                     oversized = len(chunk) > _MAX_LINE and not chunk.endswith("\n")
                     if oversized:
                         while chunk and not chunk.endswith("\n"):
                             chunk = pipe.readline(_MAX_LINE + 1)
-                        messages.put((label, "", True))
+                        send_message((label, "", True))
                     else:
-                        messages.put((label, chunk.rstrip("\r\n"), False))
+                        send_message((label, chunk.rstrip("\r\n"), False))
+            except OSError as error:
+                if not stop_readers.is_set():
+                    send_message(("err", f"Cannot read yt-dlp output: {redact(str(error))}", True))
             finally:
-                messages.put((label, None, False))
+                pipe.close()
+                send_message((label, None, False))
 
         threads = [
             threading.Thread(target=read_pipe, args=(process.stdout, "out"), daemon=True),
@@ -387,12 +425,21 @@ class Runner:
         oversized = False
         timed_out = False
         started = time.monotonic()
+        drain_deadline = None
         try:
-            while ended < 2:
+            # EOF only means the child released these pipes. It may still be
+            # running, so keep enforcing its deadline until it has also exited.
+            while ended < 2 or process.poll() is None:
+                if job is not None and not job.closed and process.poll() is not None:
+                    job.close()
+                    drain_deadline = time.monotonic() + 5
                 if timeout is not None and time.monotonic() - started >= timeout:
                     timed_out = True
-                    _stop_process(process)
+                    _stop_process(process, job=job)
                     timeout = None
+                    drain_deadline = time.monotonic() + 5
+                if drain_deadline is not None and time.monotonic() > drain_deadline:
+                    raise RunnerError("yt-dlp exited but its output streams did not close")
                 try:
                     label, line, too_big = messages.get(timeout=0.1)
                 except queue.Empty:
@@ -415,22 +462,32 @@ class Runner:
                         progress(safe)
             return _ProcessResult(process.wait(), "\n".join(tail), oversized, timed_out)
         except BaseException:
-            _stop_process(process)
+            _stop_process(process, job=job)
             raise
         finally:
+            if job is not None:
+                job.close()
             # Drain before joining: a producer may otherwise remain blocked on a
             # full queue when the consumer was interrupted.
-            while any(thread.is_alive() for thread in threads):
+            cleanup_deadline = time.monotonic() + 5
+            while (
+                any(thread.is_alive() for thread in threads) and time.monotonic() < cleanup_deadline
+            ):
                 try:
                     messages.get(timeout=0.1)
                 except queue.Empty:
                     pass
                 for thread in threads:
                     thread.join(timeout=0.01)
-            if process.stdout:
-                process.stdout.close()
-            if process.stderr:
-                process.stderr.close()
+            stop_readers.set()
+            if job is not None:
+                for thread in threads:
+                    if thread.is_alive() and thread.native_id is not None:
+                        job.cancel_reader_io(thread.native_id)
+                for thread in threads:
+                    thread.join(timeout=1)
+            if any(thread.is_alive() for thread in threads):
+                raise RunnerError("Could not finish reading yt-dlp output during bounded shutdown")
 
     def discover(
         self,
@@ -621,6 +678,7 @@ class Runner:
             template == "-"
             or Path(template).is_absolute()
             or PureWindowsPath(template).drive
+            or PureWindowsPath(template).root
             or ".." in template.replace("\\", "/").split("/")
             or ":" in template
         ):

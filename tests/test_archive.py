@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import sqlite3
+from collections.abc import Generator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -47,8 +49,62 @@ def complete(archive: Archive, item: dict, recipe: str = "original") -> Path:
 
 
 def db_rows(archive: Archive, query: str) -> list[tuple]:
-    with sqlite3.connect(archive.database_path) as db:
+    with closing(sqlite3.connect(archive.database_path)) as db:
         return db.execute(query).fetchall()
+
+
+@pytest.fixture
+def tracked_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[list[sqlite3.Connection]]:
+    """Keep connections alive so garbage collection cannot hide a leaked handle."""
+    connect = sqlite3.connect
+    retained: list[sqlite3.Connection] = []
+
+    def track(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        retained.append(connection)
+        return connection
+
+    monkeypatch.setattr("ytp.archive.sqlite3.connect", track)
+    yield retained
+    for connection in retained:
+        connection.close()
+
+
+def assert_connections_closed(connections: list[sqlite3.Connection]) -> None:
+    assert connections, "The test must exercise an actual SQLite connection"
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+
+
+def test_create_closes_retained_database_connections(tmp_path: Path, tracked_connections):
+    archive = Archive.create(tmp_path / "archive", "https://example.test/channel", "channel")
+    assert_connections_closed(tracked_connections)
+    # Windows rejects these operations while an open SQLite handle remains.
+    archive.database_path.unlink()
+    archive.meta.rename(archive.root / "renamed-state")
+
+
+def test_failed_create_closes_retained_database_connection(
+    tmp_path: Path,
+    tracked_connections,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr("ytp.archive._SCHEMA", "THIS IS NOT SQL;")
+    with pytest.raises(sqlite3.DatabaseError):
+        Archive.create(tmp_path / "archive", "https://example.test/channel", "channel")
+    assert_connections_closed(tracked_connections)
+    (tmp_path / "archive" / ".ytp" / "state.sqlite3").unlink()
+
+
+def test_failed_connection_setup_closes_retained_handle(archive: Archive, tracked_connections):
+    archive.database_path.write_bytes(b"This is not a SQLite database.\n" * 100)
+    with pytest.raises(sqlite3.DatabaseError):
+        Archive.open(archive.root)
+    assert_connections_closed(tracked_connections)
+    archive.database_path.unlink()
 
 
 def test_create_open_idempotence_and_distinct_source(archive: Archive):

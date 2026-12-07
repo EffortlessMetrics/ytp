@@ -38,6 +38,15 @@ jobs:
           "$RUNNER_TEMP/ytp-wheel/bin/ytp" --version
           "$RUNNER_TEMP/ytp-wheel/bin/ytp" doctor --json
 
+      - name: Verify installation from the public source archive
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          export UV_TOOL_DIR="$RUNNER_TEMP/ytp-tools"
+          export UV_TOOL_BIN_DIR="$RUNNER_TEMP/ytp-bin"
+          uv tool install --python 3.15 "https://github.com/${{ github.repository }}/archive/${{ github.sha }}.tar.gz"
+          "$UV_TOOL_BIN_DIR/ytp" --version
+
   platform:
     if: github.event_name != 'pull_request'
     strategy:

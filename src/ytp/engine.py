@@ -622,6 +622,7 @@ class EngineManager:
             return False
         command = [
             sys.executable,
+            "-I",
             "-m",
             "ytp._update",
             "--home",

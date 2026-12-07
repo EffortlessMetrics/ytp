@@ -16,7 +16,7 @@ application; its internal classes are not a stable public Python API.
 | [`config.py`](../src/ytp/config.py) | Typed TOML validation, application paths, and named authentication references. |
 | [`sources.py`](../src/ytp/sources.py) | URL normalization and explicit video, playlist, channel, or section intent. |
 | [`engine.py`](../src/ytp/engine.py), [`_update.py`](../src/ytp/_update.py) | Managed engine generations, local version policy, activation, rollback, and a bounded background updater. |
-| [`runner.py`](../src/ytp/runner.py) | The yt-dlp subprocess boundary, recipes, structured output parsing, cancellation, and provisional error classification. |
+| [`runner.py`](../src/ytp/runner.py), [`windows_job.py`](../src/ytp/windows_job.py) | The yt-dlp subprocess boundary, recipes, structured output parsing, cancellation, and provisional error classification. |
 | [`service.py`](../src/ytp/service.py) | Discovery, acquisition planning, archive synchronization, retries, receipts, and stopping after shared failures. |
 | [`archive.py`](../src/ytp/archive.py) | Archive identity, SQLite state, artifact evidence, adoption, audit, exclusions, and recoverable repair. |
 | [`dependencies.py`](../src/ytp/dependencies.py) | Local FFmpeg and ffprobe resolution and bounded version checks. |
@@ -52,6 +52,14 @@ provides direct argument forwarding when the caller needs the wider yt-dlp CLI.
 Explicit native configuration files are supported there; ambient yt-dlp
 configuration does not silently change a managed job.
 
+On POSIX systems, a download runs in its own process group so cancellation can
+stop the downloader and its subprocesses together. On Windows, the process
+starts suspended, joins a private Job Object, and then resumes. Closing that job
+terminates its descendants even if the original process has already exited.
+If ownership cannot be established, the suspended child is terminated before it
+executes. Output draining has a bounded shutdown path. Raw execution uses the
+same process ownership.
+
 ## Engine generations
 
 The managed provider creates each virtual environment at its permanent path.
@@ -65,8 +73,9 @@ Their lifetime does not depend on the application's own uv tool environment.
 Virtual environments are not renamed after installation, consistent with
 [Python's documented environment portability limits](https://docs.python.org/3.15/library/venv.html).
 
-A running job keeps one immutable engine command. The background worker checks
-official PyPI metadata after the configured interval and prepares a new
+A running job keeps one immutable engine command. The background worker runs
+Python in isolated mode so an archive-local module cannot shadow its entry
+point. It checks official PyPI metadata after the configured interval and prepares a new
 generation when yt-dlp changes. An update never replaces the files of the active
 generation. A failed check or installation preserves the current engine and
 records the failure for local inspection. An explicit update can also refresh

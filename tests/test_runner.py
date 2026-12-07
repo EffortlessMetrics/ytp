@@ -24,6 +24,39 @@ def fake_runner(tmp_path: Path, program: str) -> Runner:
     return Runner((sys.executable, str(script)), "fixture")
 
 
+def test_timeout_remains_active_after_child_closes_both_output_pipes(tmp_path):
+    runner = fake_runner(
+        tmp_path,
+        """
+        import os,time
+        os.close(1)
+        os.close(2)
+        time.sleep(10)
+        """,
+    )
+    harness = textwrap.dedent(f"""
+        import json,time
+        from ytp.runner import Runner
+        started = time.monotonic()
+        result = Runner({runner.command!r})._run([], on_stdout=lambda _: None, timeout=0.1)
+        print(json.dumps({{'timed_out': result.timed_out, 'elapsed': time.monotonic() - started}}))
+    """)
+    # Bound the test itself as well as the downloader's requested timeout.
+    completed = subprocess.run(
+        [sys.executable, "-c", harness],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    result = json.loads(completed.stdout)
+    assert result["timed_out"]
+    # Include the Windows console-break grace and bounded job teardown, while
+    # distinguishing the former unbounded wait for the child's natural exit.
+    assert result["elapsed"] < 8
+
+
 def test_postprocess_error_after_move_is_not_success(tmp_path):
     output = tmp_path / "media.bin"
     output.write_bytes(b"media exists")

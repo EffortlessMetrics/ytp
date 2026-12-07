@@ -14,7 +14,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and
 [FFmpeg](https://ffmpeg.org/download.html), then:
 
 ```sh
-uv tool install --python 3.15 git+https://github.com/EffortlessMetrics/ytp.git
+uv tool install --python 3.15 https://github.com/EffortlessMetrics/ytp/archive/refs/heads/main.tar.gz
 ytp doctor
 ```
 
@@ -24,10 +24,10 @@ support package. `ytp engine install` prepares it ahead of time. FFmpeg remains
 an external dependency; doctor reports executable paths, versions, and problems.
 
 The executable is **`ytp`**; the Python distribution is `effortless-ytp`. These
-instructions install from Git, and do not imply a PyPI release. If needed, run
-`uv tool update-shell` and reopen the terminal. If an old Rust `ytp` is still on
-PATH, check which executable your shell resolves and remove the older install
-through its original installer.
+instructions install from a GitHub source archive, and do not imply a PyPI
+release. If needed, run `uv tool update-shell` and reopen the terminal. If an old
+Rust `ytp` is still on PATH, check which executable your shell resolves and remove
+the older install through its original installer.
 
 ## Start here
 
@@ -114,7 +114,7 @@ ytp engine rollback
 
 Rollback also pins the restored version. Explicit `engine update` refreshes the
 dependency stack; automatic checks avoid reinstalling the same yt-dlp release.
-YTP itself is upgraded separately with `uv tool upgrade effortless-ytp`.
+YTP itself is upgraded separately with `uv tool upgrade effortless-ytp --reinstall`.
 
 ## Existing files and authentication
 

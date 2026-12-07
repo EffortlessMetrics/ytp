@@ -18,7 +18,7 @@ import subprocess
 import uuid
 from collections import Counter
 from collections.abc import Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -287,7 +287,7 @@ class Archive:
             )
         meta.mkdir()
         with FileLock(meta / "archive.lock"):
-            with sqlite3.connect(meta / "state.sqlite3") as db:
+            with closing(sqlite3.connect(meta / "state.sqlite3")) as db, db:
                 db.execute("PRAGMA journal_mode=DELETE")
                 db.execute("PRAGMA synchronous=FULL")
                 db.executescript(_SCHEMA)
@@ -344,10 +344,10 @@ class Archive:
         self._validate_state_paths()
         uri = self.database_path.as_uri() + ("?mode=rw" if write else "?mode=ro")
         db = sqlite3.connect(uri, uri=True, timeout=3)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA synchronous=FULL")
         try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
             yield db
             if write:
                 db.commit()

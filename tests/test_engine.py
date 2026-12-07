@@ -277,7 +277,7 @@ def test_worker_launch_is_bounded_module_not_shell(
     monkeypatch.setattr(subprocess, "Popen", launch)
     assert manager.maybe_update_background()
     command, kwargs = calls[0]
-    assert command[:3] == [sys.executable, "-m", "ytp._update"]
+    assert command[:4] == [sys.executable, "-I", "-m", "ytp._update"]
     assert not kwargs.get("shell")
     assert kwargs["stdin"] == subprocess.DEVNULL
 
@@ -297,3 +297,19 @@ def test_policy_file_is_small_explicit_json(manager: CandidateInstaller) -> None
     manager.set_policy(channel="nightly", pin="2026.12.6.dev1")
     policy = json.loads((manager.home / "policy.json").read_text())
     assert policy == {"schema_version": 1, "channel": "nightly", "pin": "2026.12.6.dev1"}
+
+
+def test_isolated_worker_cannot_import_an_archive_local_ytp_package(tmp_path: Path) -> None:
+    shadow = tmp_path / "ytp"
+    shadow.mkdir()
+    (shadow / "__init__.py").write_text("raise RuntimeError('unexpected local package')\n")
+    result = subprocess.run(
+        [sys.executable, "-I", "-m", "ytp._update", "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--home" in result.stdout
+    assert "unexpected local package" not in result.stderr
