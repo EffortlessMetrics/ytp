@@ -33,25 +33,35 @@ the older install through its original installer.
 
 ```sh
 # One video, saved in the current directory.
-ytp get "https://www.youtube.com/watch?v=VIDEO_ID"
+ytp "https://www.youtube.com/watch?v=VIDEO_ID"
 
 # An explicit audio conversion.
-ytp get "https://www.youtube.com/watch?v=VIDEO_ID" --recipe mp3
+ytp "https://www.youtube.com/watch?v=VIDEO_ID" --recipe mp3
 
-# Create an archive of videos, Shorts, and streams.
-ytp archive "https://www.youtube.com/@CHANNEL" --to "./channel-archive"
+# Start or continue a channel archive in the current directory.
+ytp "https://www.youtube.com/@CHANNEL"
 
-# Later: discover new/missed items and reuse successful acquisitions.
-ytp sync "./channel-archive"
-ytp status "./channel-archive"
-
-# Retry known failures or explicitly restore missing/damaged files.
-ytp retry "./channel-archive"
-ytp sync "./channel-archive" --repair
+# Inside that archive, the saved source and settings are enough.
+ytp
+ytp status
 ```
 
 Replace the example identifiers with real URLs. Quote URLs in your shell,
-especially those containing `&`. `ytp URL` is shorthand for `ytp get URL`.
+especially those containing `&`. YTP recognizes the source: a video is a one-off
+download; a channel, section, or playlist creates or continues a persistent
+archive. A channel includes videos, Shorts, and streams. `ytp @CHANNEL` also works.
+
+Repeat the same command to discover new items, resume unfinished work, and retry
+failed acquisitions. Completed archive acquisitions are reused. There is no
+separate start or resume mode to select. Each invocation makes a bounded attempt;
+site blocks and repeated shared failures still stop the run.
+
+Archives use the current directory by default. `--to PATH` selects another one;
+an explicitly configured archive root retains its source-specific directories.
+Each collection archive owns its directory, so a different collection needs a
+different directory. Existing matching media with information sidecars can be
+indexed during initial creation; unrelated files and nested YTP archives are left
+alone. Custom output-option variants require their own acquisitions.
 
 ### Source intent
 
@@ -63,15 +73,18 @@ especially those containing `&`. `ytp URL` is shorthand for `ytp get URL`.
 | Channel `/videos`, `/shorts`, or `/streams` | Only that section | `--as channel` expands to the channel |
 | Other supported HTTP(S) URL | One item | `--as playlist` for a generic collection |
 
-`get` runs a one-off job. `archive` creates durable local state. Both accept a
-single video or collection. Duplicate playlist positions remain observations of
-one item, while acquisition deduplication uses the actual media identity.
+`get` explicitly runs a one-off job, including for a collection. `archive`
+explicitly creates durable local state, including for a single video. `sync PATH`
+continues an archive at another path; `retry PATH` uses known work without
+refreshing discovery. These are optional controls. Duplicate playlist positions
+remain observations of one item, while acquisition deduplication uses the actual
+media identity.
 
 ```sh
 ytp inspect "https://www.youtube.com/@CHANNEL" --json
-ytp archive "https://www.youtube.com/@CHANNEL/streams" --to "./streams"
-ytp get "https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID" --as playlist
-ytp archive "https://www.youtube.com/@CHANNEL" --plan
+ytp "https://www.youtube.com/@CHANNEL/streams" --to "./streams"
+ytp "https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID" --as playlist
+ytp "https://www.youtube.com/@CHANNEL" --plan
 ```
 
 `--plan` may contact the source and bootstrap a missing engine. It does not
@@ -129,7 +142,7 @@ ytp adopt "./existing-files" --source "https://www.youtube.com/@CHANNEL" \
 # Store a reference to a browser or an exported Netscape cookies file.
 ytp auth set personal --browser firefox
 ytp auth set exported --cookies "/private/path/cookies.txt"
-ytp archive "https://www.youtube.com/@CHANNEL" --auth personal --to "./channel-archive"
+ytp "https://www.youtube.com/@CHANNEL" --auth personal --to "./channel-archive"
 ```
 
 A ledger entry or sidecar alone is not proof of acquired media. An archive stores
@@ -139,14 +152,15 @@ accounts or retry bot challenges with another identity on its own.
 ## Recovery and advanced use
 
 ```sh
-ytp audit "./channel-archive" --hash --probe --record
-ytp sync "./channel-archive" --repair
+ytp audit --hash --probe --record
+ytp --repair
+ytp --no-retry
 ytp exclude "youtube:VIDEO_ID" --path "./channel-archive"
 ytp restore "youtube:VIDEO_ID" --path "./channel-archive"
 ytp sync --all
 
 # Managed jobs allow selected format, subtitle, and rate options.
-ytp get "URL" -- --format "bv*[height<=1080]+ba/b"
+ytp "URL" -- --format "bv*[height<=1080]+ba/b"
 
 # Use the upstream escape hatch for unrestricted yt-dlp behavior.
 ytp run -- --list-formats "URL"
@@ -156,6 +170,10 @@ ytp run --native-config "/path/to/yt-dlp.conf" -- "URL"
 Repair preserves recorded existing files in quarantine before reacquiring them.
 Removing a local file does not silently trigger a download; `--repair` makes
 restoration explicit. Exclusions suppress future work without deleting media.
+Ordinary interrupted or failed acquisitions are retried by the normal command;
+`--no-retry` temporarily leaves previous failures alone. One-off video downloads
+use yt-dlp's partial-file continuation; use `archive VIDEO_URL` when you want
+persistent acquisition identity and stable archive paths for a single video.
 
 Managed commands ignore ambient yt-dlp configuration and own output paths,
 completion events, and archive accounting. `run` delegates raw behavior and does

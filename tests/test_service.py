@@ -309,3 +309,68 @@ def test_first_sync_of_adopted_handle_binds_stable_channel_identity(settings, tm
     assert Archive.open(target).manifest["source_aliases"] == [
         "https://www.youtube.com/@old/shorts"
     ]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("extra_args", [(), ("--format", "best")])
+def test_bare_video_then_channel_in_nonempty_cwd_adopts_only_matching_baseline_media(
+    extra_args, settings, media, real_engine, tmp_path, monkeypatch
+):
+    url, fixture = media
+    target = tmp_path / "current folder"
+    target.mkdir()
+    monkeypatch.chdir(target)
+    app = Application(settings)
+    video = app.acquire(url)
+    assert video["command"] == "get"
+    assert video["succeeded"] == 1
+    assert video["destination"] == str(target)
+    assert not (target / ".ytp").exists()
+    downloaded = next(target.glob("*.wav"))
+    assert downloaded.read_bytes() == fixture.read_bytes()
+    discovery = app.inspect(url)
+
+    # A current directory can contain unrelated media and notes. Its matching
+    # legacy pair may satisfy a baseline recipe, never arbitrary custom options.
+    unrelated = target / "unrelated.info.json"
+    unrelated.write_text(
+        json.dumps(
+            {
+                "id": "unrelated",
+                "extractor_key": "Generic",
+                "webpage_url": "https://example.test/unrelated.wav",
+            }
+        )
+    )
+    (target / "unrelated.wav").write_bytes(fixture.read_bytes())
+    (target / "notes.txt").write_text("unrelated notes")
+    (target / "downloaded.txt").write_bytes(b"\xff unrelated non-UTF8 file")
+    originals = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in target.iterdir()
+        if path.is_file()
+    }
+    channel = "https://www.youtube.com/@local-fixture"
+
+    def discover_collection(source, *, kind, **kwargs):
+        return Discovery(
+            items=discovery.items,
+            source_url=source,
+            source_kind=kind,
+            source_id="UC" + "c" * 22,
+        )
+
+    monkeypatch.setattr(app.runner(), "discover", discover_collection)
+    archived = app.acquire(channel, extra_args=extra_args)
+    assert archived["archive"] == str(target)
+    assert archived["planned"] == (1 if extra_args else 0), archived
+    assert archived["succeeded"] == (1 if extra_args else 0), archived
+    archive = Archive.open(target)
+    assert archive.status()["items"] == 1
+    assert archive.status()["acquisitions"] == {"complete": 1}
+    assert all(
+        (path.read_bytes(), path.stat().st_mtime_ns) == saved for path, saved in originals.items()
+    )
+    repeated = app.acquire(channel)
+    assert repeated["planned"] == 0
+    assert repeated["variant"] == archived["variant"]

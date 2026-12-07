@@ -93,16 +93,18 @@ def test_failed_create_closes_retained_database_connection(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr("ytp.archive._SCHEMA", "THIS IS NOT SQL;")
-    with pytest.raises(sqlite3.DatabaseError):
+    with pytest.raises(ArchiveError) as failure:
         Archive.create(tmp_path / "archive", "https://example.test/channel", "channel")
+    assert isinstance(failure.value.__cause__, sqlite3.DatabaseError)
     assert_connections_closed(tracked_connections)
     (tmp_path / "archive" / ".ytp" / "state.sqlite3").unlink()
 
 
 def test_failed_connection_setup_closes_retained_handle(archive: Archive, tracked_connections):
     archive.database_path.write_bytes(b"This is not a SQLite database.\n" * 100)
-    with pytest.raises(sqlite3.DatabaseError):
+    with pytest.raises(ArchiveError) as failure:
         Archive.open(archive.root)
+    assert isinstance(failure.value.__cause__, sqlite3.DatabaseError)
     assert_connections_closed(tracked_connections)
     archive.database_path.unlink()
 

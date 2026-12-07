@@ -18,7 +18,7 @@ import subprocess
 import uuid
 from collections import Counter
 from collections.abc import Generator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,6 +46,25 @@ MEDIA_EXTENSIONS = frozenset(
         ".flv",
         ".mpeg",
         ".mpg",
+        ".mka",
+        ".m4b",
+        ".aiff",
+        ".aif",
+        ".alac",
+        ".caf",
+        ".weba",
+    }
+)
+AUDIO_EXTENSIONS = frozenset(
+    {
+        ".m4a",
+        ".mp3",
+        ".opus",
+        ".ogg",
+        ".flac",
+        ".wav",
+        ".aac",
+        ".wma",
         ".mka",
         ".m4b",
         ".aiff",
@@ -193,6 +212,34 @@ def _clean_item(item: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+def _has_video_evidence(info: dict[str, Any]) -> bool:
+    """Recognize known video sources without claiming to probe the local media."""
+    if str(info.get("extractor_key") or info.get("ie_key") or "").lower() == "youtube":
+        return True
+    candidates = [info]
+    for field in ("formats", "requested_formats", "requested_downloads"):
+        formats = info.get(field)
+        if isinstance(formats, list):
+            candidates.extend(format for format in formats if isinstance(format, dict))
+    return any(
+        isinstance(format.get("vcodec"), str)
+        and format["vcodec"].lower() not in {"", "none", "unknown"}
+        for format in candidates
+    )
+
+
+def _has_audio_only_evidence(info: dict[str, Any], path: Path) -> bool:
+    extension = path.suffix.lower()
+    if extension in AUDIO_EXTENSIONS and extension != ".ogg":
+        return True
+    if info.get("vcodec") == "none":
+        # A sidecar for an audio WebM/MP4 does not establish video completion.
+        # Its format fields do not describe a different container with the same stem.
+        described_extension = info.get("ext")
+        return not described_extension or extension == f".{described_extension}".lower()
+    return False
+
+
 def _component(text: str, limit: int = 80) -> str:
     text = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", text).strip(" .")
     text = text.encode("utf-8")[:limit].decode("utf-8", errors="ignore").rstrip(" .")
@@ -267,10 +314,29 @@ class Archive:
         source_kind: str = "auto",
         recipe: str = "original",
         source_id: str | None = None,
+        *,
+        pending_adoption: bool = False,
+        auth_profile: str | None = None,
+        recipe_options: tuple[str, ...] | None = None,
+        adoption_item_keys: set[str] | None = None,
     ) -> Archive:
         root = Path(root).expanduser().resolve()
         if not source_url or not recipe:
             raise ArchiveError("An archive requires a source URL and recipe")
+        if not isinstance(pending_adoption, bool):
+            raise ArchiveError("Pending adoption must be a boolean")
+        if auth_profile is not None and (not isinstance(auth_profile, str) or not auth_profile):
+            raise ArchiveError("An authentication profile must be a nonempty name")
+        if recipe_options is not None and (
+            not isinstance(recipe_options, tuple)
+            or not all(isinstance(option, str) for option in recipe_options)
+        ):
+            raise ArchiveError("Initial recipe options must be a tuple of strings")
+        if adoption_item_keys is not None and (
+            not isinstance(adoption_item_keys, set)
+            or not all(isinstance(key, str) and key for key in adoption_item_keys)
+        ):
+            raise ArchiveError("Initial adoption identities must be a set of nonempty strings")
         marker = root / ".ytp" / "archive.json"
         if marker.exists():
             archive = cls(root)
@@ -287,23 +353,34 @@ class Archive:
             )
         meta.mkdir()
         with FileLock(meta / "archive.lock"):
-            with closing(sqlite3.connect(meta / "state.sqlite3")) as db, db:
-                db.execute("PRAGMA journal_mode=DELETE")
-                db.execute("PRAGMA synchronous=FULL")
-                db.executescript(_SCHEMA)
-            atomic_json(
-                marker,
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "archive_id": str(uuid.uuid4()),
-                    "created_at": _now(),
-                    "source_url": source_url,
-                    "source_kind": source_kind,
-                    "source_id": source_id,
-                    "recipe": recipe,
-                    "layout": "year",
-                },
-            )
+            try:
+                with closing(sqlite3.connect(meta / "state.sqlite3")) as db, db:
+                    db.execute("PRAGMA journal_mode=DELETE")
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.executescript(_SCHEMA)
+            except sqlite3.DatabaseError as exc:
+                raise ArchiveError("Cannot initialize the archive database") from exc
+            manifest: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "archive_id": str(uuid.uuid4()),
+                "created_at": _now(),
+                "source_url": source_url,
+                "source_kind": source_kind,
+                "source_id": source_id,
+                "recipe": recipe,
+                "layout": "year",
+            }
+            if pending_adoption:
+                manifest["pending_adoption"] = True
+            if adoption_item_keys is not None:
+                manifest["adoption_item_keys"] = sorted(adoption_item_keys)
+            if auth_profile is not None:
+                manifest["auth_profile"] = auth_profile
+            if recipe_options is not None:
+                manifest["recipe_options"] = {recipe_base(recipe): list(recipe_options)}
+            # The first recognizable marker includes the intent needed to resume
+            # an interruption before adoption or the first acquisition begins.
+            atomic_json(marker, manifest)
         return cls(root)
 
     @contextmanager
@@ -343,20 +420,25 @@ class Archive:
     def _connection(self, *, write: bool = False) -> Generator[sqlite3.Connection]:
         self._validate_state_paths()
         uri = self.database_path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-        db = sqlite3.connect(uri, uri=True, timeout=3)
         try:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA synchronous=FULL")
-            yield db
-            if write:
-                db.commit()
-        except BaseException:
-            if write:
-                db.rollback()
-            raise
-        finally:
-            db.close()
+            with closing(sqlite3.connect(uri, uri=True, timeout=3)) as db:
+                try:
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA foreign_keys=ON")
+                    db.execute("PRAGMA synchronous=FULL")
+                    yield db
+                    if write:
+                        db.commit()
+                except BaseException:
+                    if write:
+                        # Retain the original failure if even rollback is unavailable.
+                        with suppress(sqlite3.DatabaseError):
+                            db.rollback()
+                    raise
+        except sqlite3.DatabaseError as exc:
+            raise ArchiveError(
+                "Cannot access the archive database; check its integrity and access permissions"
+            ) from exc
 
     def _validate_state_paths(self) -> None:
         if not self.manifest_path.is_file() or not self.database_path.is_file():
@@ -652,23 +734,7 @@ class Archive:
                 "mp3": {".mp3"},
                 "mkv": {".mkv"},
                 "compatible": {".mp4"},
-                "audio": {
-                    ".m4a",
-                    ".mp3",
-                    ".opus",
-                    ".ogg",
-                    ".flac",
-                    ".wav",
-                    ".aac",
-                    ".wma",
-                    ".mka",
-                    ".m4b",
-                    ".aiff",
-                    ".aif",
-                    ".alac",
-                    ".caf",
-                    ".weba",
-                },
+                "audio": AUDIO_EXTENSIONS,
             }.get(base_recipe)
             if (
                 state == "complete"
@@ -780,14 +846,45 @@ class Archive:
             )
         return count
 
+    @staticmethod
+    def _repair_literal_path(root: Path, relative: str) -> Path:
+        """Use the recorded pathname; never resolve a new alias into a move target."""
+        path = Path(relative)
+        if path.anchor or not path.parts or ".." in path.parts:
+            raise ArchiveError("Invalid relative repair artifact path")
+        literal = root
+        for part in path.parts:
+            literal /= part
+            if literal.is_symlink() or literal.is_junction():
+                raise ArchiveError("Repair paths must not contain symbolic links or junctions")
+        return literal
+
+    def _repair_source(self, relative: str) -> Path:
+        if Path(relative).parts[:1] == (".ytp",):
+            raise ArchiveError("An archive artifact cannot replace archive state")
+        return self._repair_literal_path(self.root, relative)
+
     def _repair_destination(self, repair_id: str, relative: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", repair_id):
             raise ArchiveError("Invalid repair journal identity")
-        source = self._relative(relative)
-        destination = self.meta / "quarantine" / repair_id / source
-        if not destination.resolve().is_relative_to(self.meta.resolve()):
-            raise ArchiveError("Repair quarantine escapes archive state")
-        return destination
+        source = self._repair_source(relative).relative_to(self.root)
+        return self._repair_literal_path(
+            self.meta, (Path("quarantine") / repair_id / source).as_posix()
+        )
+
+    def _repair_move_paths(self, repair_id: str, relative: str) -> tuple[Path, Path]:
+        source = self._repair_source(relative)
+        destination = self._repair_destination(repair_id, relative)
+        if source.exists():
+            if not source.is_file():
+                raise ArchiveError("A repair artifact is no longer a regular file")
+            if destination.exists():
+                raise ArchiveError(
+                    "Both original and quarantine file exist; refusing to overwrite either"
+                )
+        elif not destination.is_file():
+            raise ArchiveError("A repair artifact is missing from both original and quarantine")
+        return source, destination
 
     def _resume_repair(self, journal_path: Path, journal: dict[str, Any]) -> None:
         if journal.get("schema_version") != 1:
@@ -825,20 +922,20 @@ class Archive:
                 or len(paths) != len(set(paths))
             ):
                 raise ArchiveError("Repair journal contains unrecorded or duplicate artifact paths")
+            # Reject every changed boundary before moving even the first artifact.
+            # Repeat the checks at each move when resuming an interrupted journal.
+            for relative in paths:
+                self._repair_move_paths(journal["repair_id"], relative)
             db.execute(
                 "UPDATE acquisitions SET status='repairing',local_state='damaged',updated_at=? "
                 "WHERE item_key=? AND recipe=?",
                 (_now(), journal["item_key"], journal["recipe"]),
             )
         for relative in journal["paths"]:
-            source = self.root / self._relative(relative)
-            destination = self._repair_destination(journal["repair_id"], relative)
-            if source.exists() and destination.exists():
-                raise ArchiveError(
-                    "Both original and quarantine file exist; refusing to overwrite either"
-                )
+            source, destination = self._repair_move_paths(journal["repair_id"], relative)
             if source.exists():
                 destination.parent.mkdir(parents=True, exist_ok=True)
+                source, destination = self._repair_move_paths(journal["repair_id"], relative)
                 os.replace(source, destination)
                 if os.name != "nt":
                     for directory in (source.parent, destination.parent):
@@ -847,8 +944,6 @@ class Archive:
                             os.fsync(descriptor)
                         finally:
                             os.close(descriptor)
-            elif not destination.is_file():
-                raise ArchiveError("A repair artifact is missing from both original and quarantine")
         journal["phase"] = "quarantined"
         atomic_json(journal_path, journal)
         with self._connection(write=True) as db:
@@ -895,7 +990,7 @@ class Archive:
                     for artifact in db.execute(
                         "SELECT path FROM artifacts WHERE item_key=? AND recipe=?", (key, recipe)
                     )
-                    if (self.root / self._relative(artifact["path"])).is_file()
+                    if self._repair_source(artifact["path"]).is_file()
                 ]
             repair_id = uuid.uuid4().hex
             journal = {
@@ -1162,24 +1257,87 @@ class Archive:
         }
 
     def adopt(
-        self, *, recipe: str | None = None, ledger: Path | str | None = None
+        self,
+        *,
+        recipe: str | None = None,
+        ledger: Path | str | None = None,
+        item_keys: set[str] | None = None,
+        include_ledger: bool = True,
     ) -> dict[str, Any]:
-        """Index legacy sidecars and final media without moving or rewriting them."""
+        """Index legacy files without moving them, optionally limited to discovered identities.
+
+        Filtered adoption leaves nested managed archives under their existing ownership.
+        """
         recipe = recipe or self.manifest["recipe"]
+        if not include_ledger and ledger is not None:
+            raise ArchiveError(
+                "An explicit ledger cannot be supplied when ledger import is disabled"
+            )
         adopted, metadata_only, invalid, ledger_invalid = 0, 0, 0, 0
+        eligible = frozenset(item_keys) if item_keys is not None else None
+        ledger_entries: list[tuple[str, str, str]] = []
+        if include_ledger:
+            ledger_path = (
+                Path(ledger).expanduser() if ledger is not None else self.root / "downloaded.txt"
+            )
+            try:
+                if ledger is not None:
+                    ledger_path = ledger_path.resolve()
+                # Read the complete ledger before adopting any sidecars. An explicit
+                # missing/unreadable path must not produce a partially adopted archive.
+                if ledger is not None or ledger_path.exists():
+                    with ledger_path.open(encoding="utf-8-sig") as stream:
+                        for line in stream:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            parts = line.split(maxsplit=1)
+                            if len(parts) != 2 or not parts[0] or not parts[1]:
+                                ledger_invalid += 1
+                                continue
+                            extractor, media_id = parts[0].lower(), parts[1]
+                            key = f"{extractor}:{media_id}"
+                            if eligible is None or key in eligible:
+                                ledger_entries.append((key, extractor, media_id))
+            except (OSError, UnicodeError) as exc:
+                raise ArchiveError(f"Cannot read adoption ledger: {ledger_path}") from exc
         media_directories: dict[Path, dict[str, list[Path]]] = {}
+        nested_archives: dict[Path, bool] = {}
+
+        def belongs_to_nested_archive(directory: Path) -> bool:
+            if directory not in nested_archives:
+                nested_archives[directory] = any(
+                    (parent / ".ytp" / "archive.json").exists()
+                    for parent in (directory, *directory.parents)
+                    if parent != self.root and parent.is_relative_to(self.root)
+                )
+            return nested_archives[directory]
+
         with self.lock():
             for sidecar in sorted(self.root.rglob("*.info.json")):
                 if self.meta in sidecar.parents:
                     continue
+                if eligible is not None and belongs_to_nested_archive(sidecar.parent):
+                    continue
                 try:
                     relative = self._relative(sidecar)
+                    if eligible is not None and belongs_to_nested_archive(
+                        (self.root / relative).parent
+                    ):
+                        continue
                     if sidecar.stat().st_size > 16 * 1024 * 1024:
                         raise ValueError("Metadata sidecar is too large")
                     info = json.loads(sidecar.read_text("utf-8"))
                     if not isinstance(info, dict):
                         raise ValueError("Metadata is not an object")
                     item = _clean_item(info)
+                    if eligible is not None and item_key(item) not in eligible:
+                        continue
+                    needs_video = (
+                        eligible is not None
+                        and recipe_base(recipe) == "original"
+                        and _has_video_evidence(info)
+                    )
                     stem = relative.removesuffix(".info.json")
                     if sidecar.parent not in media_directories:
                         by_stem: dict[str, list[Path]] = {}
@@ -1191,6 +1349,13 @@ class Archive:
                         path
                         for path in media_directories[sidecar.parent].get(Path(stem).name, [])
                         if self._file_state(str(path))[0] == "present"
+                        and not (needs_video and _has_audio_only_evidence(info, path))
+                        and (
+                            eligible is None
+                            or not belongs_to_nested_archive(
+                                (self.root / self._relative(path)).parent
+                            )
+                        )
                     ]
                     self.record_discovery([item], complete=False, origin="adoption")
                     item["output_stem"] = stem
@@ -1226,27 +1391,11 @@ class Archive:
                         invalid += 1
                 except OSError, ValueError, TypeError, ArchiveError:
                     invalid += 1
-            ledger_path = Path(ledger) if ledger else self.root / "downloaded.txt"
-            if not ledger_path.is_absolute():
-                ledger_path = self.root / ledger_path
-            if ledger_path.is_file():
-                with (
-                    self._connection(write=True) as db,
-                    ledger_path.open(encoding="utf-8-sig") as stream,
-                ):
-                    for line in stream:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        parts = line.split(maxsplit=1)
-                        if len(parts) != 2 or not parts[0] or not parts[1]:
-                            ledger_invalid += 1
-                            continue
-                        extractor, media_id = parts[0].lower(), parts[1]
-                        db.execute(
-                            "INSERT OR IGNORE INTO legacy_ledger VALUES(?,?,?)",
-                            (f"{extractor}:{media_id}", extractor, media_id),
-                        )
+            if ledger_entries:
+                with self._connection(write=True) as db:
+                    db.executemany(
+                        "INSERT OR IGNORE INTO legacy_ledger VALUES(?,?,?)", ledger_entries
+                    )
         return {
             "adopted": adopted,
             "metadata_only": metadata_only,

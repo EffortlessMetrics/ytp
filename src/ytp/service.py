@@ -18,7 +18,7 @@ from ytp.common import FileLock, YTPError, atomic_json, read_json, redact
 from ytp.config import Settings
 from ytp.engine import Engine, EngineManager
 from ytp.runner import Discovery, Runner, validate_extra_args
-from ytp.sources import normalize_source
+from ytp.sources import Source, normalize_source
 
 SUCCESS = {"success", "complete", "downloaded", "metadata"}
 BLOCKING = {"bot", "rate_limit", "rate-limit", "disk", "disk_full", "identity"}
@@ -164,6 +164,67 @@ class Application:
                 f"The download result is retained; saving its optional receipt failed: {error}"
             )
 
+    def acquire(
+        self,
+        source: str | None = None,
+        *,
+        kind: str = "auto",
+        to: Path | None = None,
+        recipe: str | None = None,
+        auth: str | None = None,
+        plan: bool = False,
+        limit: int | None = None,
+        retry: bool = True,
+        repair: bool = False,
+        extra_args: tuple[str, ...] = (),
+    ) -> dict:
+        """Choose the normal workflow from the source and existing local state."""
+        validate_extra_args(extra_args)
+        if source is None:
+            if kind != "auto":
+                raise YTPError(
+                    "Supply a source URL with --as; continuing an archive uses its saved scope."
+                )
+            return self.sync(
+                to or Path.cwd(),
+                recipe=recipe,
+                auth=auth,
+                plan=plan,
+                limit=limit,
+                retry=retry,
+                repair=repair,
+                extra_args=extra_args,
+            )
+        selected = normalize_source(source, kind)
+        if selected.kind == "video":
+            if repair:
+                raise YTPError(
+                    "Repair requires a saved archive. Run 'ytp --repair' in its folder, "
+                    "or use 'ytp archive URL --repair' for an explicitly archived video."
+                )
+            return self.get(
+                selected.url,
+                kind=selected.kind,
+                to=to,
+                recipe=recipe,
+                auth=auth,
+                plan=plan,
+                limit=limit,
+                extra_args=extra_args,
+            )
+        return self.archive(
+            selected.url,
+            kind=selected.kind,
+            to=to,
+            recipe=recipe,
+            auth=auth,
+            plan=plan,
+            limit=limit,
+            retry=retry,
+            repair=repair,
+            extra_args=extra_args,
+        )
+
     def get(
         self,
         source: str,
@@ -266,20 +327,13 @@ class Application:
         return [Path(path) for path in read_json(self.settings.data_dir / "archives.json", {})]
 
     def _destination(self, discovery: Discovery) -> Path:
-        base = (self.settings.archive_root or Path.cwd()).expanduser().resolve()
+        if self.settings.archive_root is None:
+            return Path.cwd().resolve()
+        base = self.settings.archive_root.expanduser().resolve()
         requested = normalize_source(discovery.source_url, discovery.source_kind)
-        for candidate in self.registered_archives():
-            if candidate.parent != base or not (candidate / ".ytp/archive.json").is_file():
-                continue
-            manifest = read_json(candidate / ".ytp/archive.json", {})
-            saved_source = normalize_source(manifest["source_url"], manifest["source_kind"])
-            if (
-                discovery.source_id
-                and manifest.get("source_id") == discovery.source_id
-                and manifest.get("source_kind") == discovery.source_kind
-                and saved_source.section == requested.section
-            ):
-                return candidate
+        existing = self._registered_archive(requested, discovery.source_id)
+        if existing is not None:
+            return existing.root
         path = urlsplit(discovery.source_url).path.rstrip("/").split("/")[-1]
         title = path or discovery.source_kind
         title = re.sub(r"[^\w@.-]+", "_", title)[:48].strip(". ") or "archive"
@@ -288,6 +342,63 @@ class Application:
         )
         identity = re.sub(r"[^\w.-]+", "_", identity)[:64]
         return base / f"{title}--{identity}"
+
+    @staticmethod
+    def _same_source(manifest: dict, source: Source, source_id: str | None = None) -> bool:
+        if (
+            not isinstance(manifest, dict)
+            or not isinstance(manifest.get("source_url"), str)
+            or manifest.get("source_kind")
+            not in {"auto", "video", "playlist", "channel", "section"}
+        ):
+            raise YTPError("Archive source identity is invalid")
+        existing = normalize_source(manifest["source_url"], manifest["source_kind"])
+        if existing.kind != source.kind or existing.section != source.section:
+            return False
+        identity = source_id or source.source_id
+        previous = manifest.get("source_id")
+        if identity and previous:
+            return identity == previous
+        aliases = manifest.get("source_aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) for alias in aliases):
+            raise YTPError("Archive source aliases are invalid")
+        return any(
+            source.url == normalize_source(url, existing.kind).url
+            for url in [existing.url, *aliases]
+        )
+
+    @staticmethod
+    def _saved_source(archive: Archive) -> Source:
+        source = normalize_source(archive.manifest["source_url"], archive.manifest["source_kind"])
+        identity = archive.manifest.get("source_id")
+        if (
+            source.kind in {"channel", "section"}
+            and isinstance(identity, str)
+            and re.fullmatch(r"UC[A-Za-z0-9_-]{22}", identity)
+        ):
+            url = f"https://www.youtube.com/channel/{identity}"
+            if source.section:
+                url += f"/{source.section}"
+            return normalize_source(url, source.kind)
+        return source
+
+    def _registered_archive(self, source: Source, source_id: str | None = None) -> Archive | None:
+        """Resolve configured-root archives before discovery when identity is known."""
+        if self.settings.archive_root is None:
+            return None
+        base = self.settings.archive_root.expanduser().resolve()
+        # Registration is only a hint: an interrupted first run can have a valid
+        # archive manifest before its registry entry was written.
+        candidates = self.registered_archives() + [
+            marker.parent.parent for marker in base.glob("*/.ytp/archive.json")
+        ]
+        for candidate in dict.fromkeys(candidates):
+            if candidate.parent != base or not (candidate / ".ytp/archive.json").is_file():
+                continue
+            manifest = read_json(candidate / ".ytp/archive.json", {})
+            if self._same_source(manifest, source, source_id):
+                return Archive.open(candidate)
+        return None
 
     def archive(
         self,
@@ -299,68 +410,110 @@ class Application:
         auth: str | None = None,
         plan: bool = False,
         limit: int | None = None,
+        retry: bool = True,
+        repair: bool = False,
         extra_args: tuple[str, ...] = (),
     ) -> dict:
         validate_extra_args(extra_args)
         self._online()
-        if not auth and to and (to.expanduser().resolve() / ".ytp/archive.json").is_file():
-            auth = Archive.open(to).manifest.get("auth_profile")
-        discovery = self.inspect(source, kind, auth)
-        destination = to.expanduser().resolve() if to else self._destination(discovery)
-        if plan:
-            return {
-                "command": "archive",
-                "plan": True,
-                "destination": str(destination),
-                "recipe": recipe or self.settings.recipe,
-                "discovery": asdict(discovery),
-            }
-        self._validate_discovery(discovery)
-        if not discovery.items:
-            raise YTPError(
-                "No accessible items were discovered; no archive was created. "
-                "Use inspect for details."
-            )
-        marker = destination / ".ytp/archive.json"
-        if marker.exists():
+        requested = normalize_source(source, kind)
+        destination = (
+            to.expanduser().resolve()
+            if to
+            else Path.cwd().resolve()
+            if self.settings.archive_root is None
+            else None
+        )
+        archive = self._registered_archive(requested) if destination is None else None
+        if archive is not None:
+            destination = archive.root
+        elif destination is not None and (destination / ".ytp/archive.json").exists():
             archive = Archive.open(destination)
-            existing = normalize_source(
-                archive.manifest["source_url"], archive.manifest["source_kind"]
-            )
-            current = normalize_source(discovery.source_url, discovery.source_kind)
+        if archive is not None:
+            saved = self._saved_source(archive)
             if (
-                existing.kind != current.kind
-                or existing.section != current.section
+                saved.kind != requested.kind
+                or saved.section != requested.section
                 or (
-                    existing.url != current.url
-                    and not (
-                        discovery.source_id
-                        and discovery.source_id == archive.manifest.get("source_id")
-                    )
+                    requested.source_id
+                    and archive.manifest.get("source_id")
+                    and requested.source_id != archive.manifest["source_id"]
                 )
             ):
                 raise YTPError(
                     "Destination belongs to a different source; choose another --to directory"
                 )
-        else:
-            if destination.exists() and any(destination.iterdir()):
-                raise YTPError(
-                    "Destination contains existing files; use 'ytp adopt PATH --source URL' first"
+            auth = auth or archive.manifest.get("auth_profile")
+            if self._same_source(archive.manifest, requested):
+                # A remembered handle is a local reference to this archive's
+                # stable source, even if the remote handle is later renamed.
+                requested = saved
+        discovery = self.inspect(requested.url, requested.kind, auth)
+        destination = destination or self._destination(discovery)
+        if archive is None and (destination / ".ytp/archive.json").exists():
+            archive = Archive.open(destination)
+            auth = auth or archive.manifest.get("auth_profile")
+        if archive is not None and not self._same_source(
+            archive.manifest,
+            normalize_source(discovery.source_url, discovery.source_kind),
+            discovery.source_id,
+        ):
+            raise YTPError(
+                "Destination belongs to a different source; choose another --to directory"
+            )
+        self._validate_discovery(discovery)
+        if plan:
+            result = {
+                "command": "archive",
+                "plan": True,
+                "destination": str(destination),
+                "recipe": recipe
+                or (archive.manifest["recipe"] if archive is not None else self.settings.recipe),
+                "retry": retry,
+                "repair": repair,
+                "discovery": asdict(discovery),
+            }
+            if archive is not None:
+                _, variant, _ = self._archive_recipe(archive, recipe, extra_args, persist=False)
+                work = archive.plan(variant, retry=retry, repair=repair, persist=False)
+                result.update(
+                    archive=str(archive.root),
+                    variant=variant,
+                    known_work=work[:limit] if limit is not None else work,
                 )
+            return result
+        if archive is None:
+            if not discovery.items:
+                raise YTPError(
+                    "No accessible items were discovered; no archive was created. "
+                    "Use inspect for details."
+                )
+            base, variant, effective_args = self._archive_recipe(
+                None, recipe, extra_args, persist=False
+            )
+            initial_adoption = variant == base
             archive = Archive.create(
                 destination,
                 discovery.source_url,
                 discovery.source_kind,
-                recipe=recipe or self.settings.recipe,
+                recipe=base,
                 source_id=discovery.source_id,
+                pending_adoption=initial_adoption,
+                adoption_item_keys=(
+                    {item_key(item) for item in discovery.items} if initial_adoption else None
+                ),
+                auth_profile=auth,
+                recipe_options=effective_args,
             )
         with archive.lock():
-            if auth:
+            if auth and archive.manifest.get("auth_profile") != auth:
                 archive.manifest["auth_profile"] = auth
                 atomic_json(archive.manifest_path, archive.manifest)
             result = self._sync_archive(
                 archive,
                 discovery=discovery,
+                retry=retry,
+                repair=repair,
                 recipe=recipe,
                 auth=auth,
                 limit=limit,
@@ -371,14 +524,16 @@ class Application:
 
     def _archive_recipe(
         self,
-        archive: Archive,
+        archive: Archive | None,
         recipe: str | None,
         extra_args: tuple[str, ...],
         *,
         persist: bool,
     ) -> tuple[str, str, tuple[str, ...]]:
         """Persist exact acquisition options; changed output intent gets a new variant."""
-        base = recipe_base(recipe or archive.manifest["recipe"])
+        base = recipe_base(
+            recipe or (archive.manifest["recipe"] if archive is not None else self.settings.recipe)
+        )
         defaults = (
             "--write-description",
             "--write-thumbnail",
@@ -395,7 +550,7 @@ class Application:
             )
         else:
             selected_defaults += ("--no-write-subs",)
-        saved = archive.manifest.get("recipe_options", {}).get(base)
+        saved = archive.manifest.get("recipe_options", {}).get(base) if archive else None
         if extra_args:
             effective = selected_defaults + tuple(validate_extra_args(extra_args))
         elif saved is not None:
@@ -410,6 +565,8 @@ class Application:
         fingerprint = hashlib.sha256(json.dumps([1, base, effective]).encode()).hexdigest()[:12]
         variant = base if effective == defaults else f"{base}@{fingerprint}"
         if persist:
+            if archive is None:
+                raise ValueError("Persisting recipe options requires an archive")
             archive.manifest.setdefault("recipe_options", {})[base] = list(effective)
             archive.manifest.setdefault("variants", {})[variant] = {
                 "recipe": base,
@@ -419,11 +576,38 @@ class Application:
             atomic_json(archive.manifest_path, archive.manifest)
         return base, variant, effective
 
+    def _resume_adoption(self, archive: Archive, discovery: Discovery | None) -> None:
+        """Finish initial matching-file adoption after any interrupted setup step."""
+        if not archive.manifest.get("pending_adoption"):
+            return
+        saved_keys = archive.manifest.get("adoption_item_keys")
+        if saved_keys is not None and (
+            not isinstance(saved_keys, list)
+            or not all(isinstance(key, str) and key for key in saved_keys)
+        ):
+            raise YTPError("Archive initial adoption identities are invalid")
+        if saved_keys is None and discovery is None:
+            return
+        keys = (
+            set(saved_keys)
+            if saved_keys is not None
+            else {item_key(item) for item in discovery.items}
+            if discovery is not None
+            else set()
+        )
+        # The phase is created only for a baseline variant. Its original recipe
+        # remains authoritative if a continuation requests another output variant.
+        recipe = recipe_base(archive.manifest["recipe"])
+        archive.adopt(recipe=recipe, item_keys=keys, include_ledger=False)
+        archive.manifest.pop("pending_adoption", None)
+        archive.manifest.pop("adoption_item_keys", None)
+        atomic_json(archive.manifest_path, archive.manifest)
+
     def sync(
         self,
         path: Path,
         *,
-        retry: bool = False,
+        retry: bool = True,
         repair: bool = False,
         plan: bool = False,
         auth: str | None = None,
@@ -437,22 +621,24 @@ class Application:
         archive = Archive.open(path)
         with archive.lock():
             profile = auth or archive.manifest.get("auth_profile")
-            discovery = (
-                self.inspect(
-                    archive.manifest["source_url"], archive.manifest["source_kind"], profile
-                )
-                if discover
-                else None
-            )
+            source = self._saved_source(archive)
+            discovery = self.inspect(source.url, source.kind, profile) if discover else None
             if plan:
-                _, variant, _ = self._archive_recipe(archive, recipe, extra_args, persist=False)
+                base, variant, _ = self._archive_recipe(archive, recipe, extra_args, persist=False)
                 # The plan is based on current archive observations. Fresh discovery is
                 # returned separately; it is not committed by this read-only preview.
                 return {
                     "command": "sync",
                     "plan": True,
                     "archive": str(archive.root),
-                    "known_work": archive.plan(variant, retry=retry, repair=repair, persist=False),
+                    "destination": str(archive.root),
+                    "recipe": base,
+                    "variant": variant,
+                    "retry": retry,
+                    "repair": repair,
+                    "known_work": archive.plan(variant, retry=retry, repair=repair, persist=False)[
+                        :limit
+                    ],
                     "discovery": asdict(discovery) if discovery else None,
                 }
             result = self._sync_archive(
@@ -475,7 +661,7 @@ class Application:
         discovery: Discovery | None,
         recipe: str | None = None,
         auth: str | None = None,
-        retry: bool = False,
+        retry: bool = True,
         repair: bool = False,
         limit: int | None = None,
         extra_args: tuple[str, ...] = (),
@@ -489,6 +675,7 @@ class Application:
             extra_args,
             persist=True,
         )
+        self._resume_adoption(archive, discovery)
         recovered = archive.recover_interrupted()
         if discovery is not None:
             archive.record_discovery(
@@ -504,10 +691,11 @@ class Application:
                 section = normalize_source(discovery.source_url, discovery.source_kind).section
                 if section:
                     canonical += f"/{section}"
-            if archive.manifest["source_url"] != canonical:
-                archive.manifest.setdefault("source_aliases", []).append(
-                    archive.manifest["source_url"]
-                )
+            if archive.manifest["source_url"] != canonical or discovery.source_url != canonical:
+                aliases = archive.manifest.setdefault("source_aliases", [])
+                for observed in (archive.manifest["source_url"], discovery.source_url):
+                    if observed != canonical and observed not in aliases:
+                        aliases.append(observed)
                 archive.manifest["source_url"] = canonical
                 atomic_json(archive.manifest_path, archive.manifest)
         items = archive.plan(variant, retry=retry, repair=repair)

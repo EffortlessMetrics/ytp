@@ -4,8 +4,14 @@ An archive records what YTP discovered, what it attempted, and which local files
 those attempts produced. It also keeps the decisions needed for later runs:
 source identity, output variants, exclusions, failures, and verification results.
 
-`ytp get` downloads without creating this state. `ytp archive` creates or updates
-an archive, and `ytp sync` returns to an existing one.
+`ytp URL` chooses the workflow from the source. A video downloads without
+creating archive state. A channel, section, or playlist starts or continues an
+archive. Repeat that command to discover new items and resume pending or failed
+work. Inside an archive, `ytp` alone uses its saved source and settings.
+
+Explicit `get` and `archive` select either workflow when needed. `sync PATH`
+continues an existing archive at another path, and `retry PATH` processes known
+work without refreshing discovery. They are optional controls.
 
 ## Choose the source
 
@@ -26,13 +32,13 @@ Quote URLs containing `&` so the shell passes the whole URL to YTP.
 ytp archive 'https://www.youtube.com/watch?v=VIDEO_ID' --to ./archives/one-video
 
 # All three channel tabs.
-ytp archive 'https://www.youtube.com/@examplechannel' --to ./archives/channel
+ytp 'https://www.youtube.com/@examplechannel' --to ./archives/channel
 
 # Only the channel's stream recordings.
-ytp archive 'https://www.youtube.com/@examplechannel/streams' --to ./archives/streams
+ytp 'https://www.youtube.com/@examplechannel/streams' --to ./archives/streams
 
 # A playlist, even when the supplied link also names a video.
-ytp archive 'https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID' \
+ytp 'https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID' \
   --as playlist --to ./archives/playlist
 ```
 
@@ -41,15 +47,27 @@ requires an explicit section URL. Channel and section intent currently apply to
 YouTube; extraction and ordinary downloads otherwise use yt-dlp's supported
 sites.
 
-Without `--to`, a new archive is created below `[archive].root` when configured,
-or below the current directory. Its directory name includes the resolved source
-identity when available. Once a YouTube channel ID has been resolved, future
-syncs use that stable channel URL. A different source cannot silently take over
-an existing archive.
+Without `--to`, a new archive uses the current directory itself. An explicitly
+configured `[archive].root` instead creates source-specific directories below
+that root, using the resolved identity when available. Once a YouTube channel ID
+has been resolved, later runs use that stable channel URL. Repeating a remembered
+handle still selects the same archive. A different source cannot silently take
+over an existing archive.
 
-An existing directory containing media requires `adopt`, described below.
-`sync` never creates a replacement archive when its directory, marker, or
-database is missing. Check the path or mounted drive when that happens.
+The current directory can already contain files. On initial creation, YTP indexes
+matching information sidecars and nonempty media for the discovered identities.
+Unrelated files and nested YTP archives are left alone. This adoption can satisfy
+a baseline recipe; it cannot prove that existing files meet arbitrary custom
+output options. File types and sidecar metadata exclude known audio-only outputs
+from satisfying an original-video request. Initial indexing keeps a pending
+phase until it finishes, so an
+interruption does not make the next run skip the remaining existing files.
+Automatic indexing uses sidecars and media; explicit `adopt`, described below,
+also supports importing historical ledger evidence.
+
+Continuing without a source, or with `sync`, requires an existing marker and
+database. It never creates a replacement archive when either is missing. Check
+the path or mounted drive when that happens.
 
 ## Discovery and acquisition are separate
 
@@ -59,8 +77,8 @@ the subsequent acquisitions, so it is useful for a trial run without changing
 the discovery scope:
 
 ```sh
-ytp archive 'https://www.youtube.com/@examplechannel' --to ./archives/channel --limit 3
-ytp sync ./archives/channel
+ytp 'https://www.youtube.com/@examplechannel' --to ./archives/channel --limit 3
+ytp 'https://www.youtube.com/@examplechannel' --to ./archives/channel
 ```
 
 Each enumeration records its timestamp, source, returned occurrences, and whether
@@ -80,7 +98,7 @@ learn that a previously observed live item has finished.
 
 ```sh
 # Network discovery, without creating an archive or downloading media.
-ytp archive 'https://www.youtube.com/@examplechannel' --plan
+ytp 'https://www.youtube.com/@examplechannel' --plan
 
 # Preview an existing archive without modifying its archive state.
 ytp --json sync ./archives/channel --plan
@@ -196,33 +214,45 @@ successful acquisition can replace that evidence.
 `audit --record` updates state; it does not download or quarantine anything.
 `--probe` requires FFprobe and honors the configured FFmpeg tool location.
 
-## Retry, repair, and exclusion
+## Continue, repair, and exclude
 
 | Action | Effect |
 | --- | --- |
-| `sync PATH` | Rescan and acquire pending work; retain previous failures for explicit retry |
+| `ytp URL`, or `ytp` inside its archive | Rescan and acquire new, pending, and previously failed work |
+| `sync PATH` | Continue the same workflow at the named archive path |
 | `retry PATH` | Process known pending and failed work without rescanning |
-| `sync PATH --retry` | Rescan and include previous failures |
-| `sync PATH --repair` | Include previously acquired items whose required artifacts are missing or known damaged |
+| `ytp --no-retry` | Leave previous failures alone during this run |
+| `ytp --repair` | Also restore previously acquired items whose required artifacts are missing or known damaged |
 | `exclude ITEM_KEY --path PATH` | Suppress future acquisition of that item across variants |
 | `restore ITEM_KEY --path PATH` | Remove that suppression so ordinary planning rules apply again |
 
-Deleting an acquired file does not silently authorize another download. Use
-`--repair` to restore it. A retry also cannot bypass the explicit repair required
-for known-damaged, previously acquired media.
+Each ordinary run makes a bounded attempt at its eligible work. Site blocks and
+repeated shared failures can stop the run; rerunning does not mean retrying
+forever within one invocation. `--retry` remains accepted as an explicit form of
+the default, while `--no-retry` opts out for that invocation.
+
+Deleting a previously acquired file does not silently authorize another
+download. Use `--repair` on the same command to restore it. Retrying an unfinished
+acquisition cannot bypass the explicit repair required for known-damaged,
+previously acquired media.
 
 ```sh
-ytp retry ./archives/channel
-ytp sync ./archives/channel --retry
-ytp sync ./archives/channel --repair
+# Inside an archive: continue, or explicitly restore missing/damaged files.
+ytp
+ytp --repair
+
+# The same behavior is available when naming its source or path.
+ytp 'https://www.youtube.com/@examplechannel' --to ./archives/channel --repair
+ytp sync ./archives/channel
 ytp exclude 'youtube:VIDEO_ID' --path ./archives/channel
 ytp restore 'youtube:VIDEO_ID' --path ./archives/channel
 ```
 
 Use the complete `item_key` from a JSON sync result or a reported failure.
 Generic item keys include their URL-derived suffix. Exclusion preserves existing
-files and observations. Restoring an exclusion does not erase a failed attempt
-or authorize repair; add the appropriate retry or repair option if needed.
+files and observations. Restoring an exclusion does not erase a failed attempt;
+ordinary runs can retry it. Restoration does not authorize repair of previously
+acquired media, which still requires `--repair`.
 
 ### Interrupted runs and repair preservation
 
@@ -251,7 +281,7 @@ ytp adopt ./existing-channel \
 # An explicitly selected legacy ledger can also be imported as evidence.
 ytp adopt ./existing-channel \
   --source 'https://www.youtube.com/@examplechannel' \
-  --ledger downloaded.txt
+  --ledger ./existing-channel/downloaded.txt
 ```
 
 Adoption reads information JSON sidecars and looks for matching, nonempty final
@@ -260,11 +290,13 @@ ledger unchanged. Thumbnails, sidecars without media, and intermediate fragment
 files do not establish an original-media acquisition. `--recipe metadata` makes
 metadata-only adoption explicit.
 
-By default, adoption reads `downloaded.txt` if present. Duplicate ledger IDs are
-deduplicated as historical evidence. A ledger entry without suitable local media
-remains unverified and does not suppress a future acquisition. Generic legacy
-sidecars without a usable webpage URL cannot establish an unambiguous remote
-identity and are not automatically adopted as completed media.
+By default, adoption reads `downloaded.txt` inside the archive if present. An
+explicit `--ledger` path is relative to the working directory; a missing or
+unreadable explicit ledger is an error. Duplicate ledger IDs are deduplicated as
+historical evidence. A ledger entry without suitable local media remains
+unverified and does not suppress a future acquisition. Generic legacy sidecars
+without a usable webpage URL cannot establish an unambiguous remote identity and
+are not automatically adopted as completed media.
 
 Previously acquired variants retain their verification evidence. Running adopt
 again cannot bless altered bytes, replace an expected hash, or rehabilitate a

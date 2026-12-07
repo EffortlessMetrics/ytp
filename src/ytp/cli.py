@@ -20,6 +20,24 @@ from ytp.service import Application
 
 RECIPES = ("original", "mkv", "compatible", "audio", "mp3", "metadata")
 KINDS = ("auto", "video", "playlist", "channel", "section")
+COMMANDS = {
+    "get",
+    "archive",
+    "inspect",
+    "sync",
+    "retry",
+    "status",
+    "audit",
+    "adopt",
+    "exclude",
+    "restore",
+    "engine",
+    "doctor",
+    "config",
+    "auth",
+    "run",
+}
+_VALUE_OPTIONS = {"--config", "--data-dir", "--as", "--auth", "--to", "--recipe", "--limit"}
 
 
 def _positive(value: str) -> int:
@@ -49,24 +67,65 @@ def _common(parser: argparse.ArgumentParser, *, child: bool = False) -> None:
     )
 
 
-def parser() -> argparse.ArgumentParser:
+def _automatic_invocation(arguments: list[str]) -> bool:
+    """Find the first positional token without treating an option's value as a command."""
+    value_pending = False
+    for argument in arguments:
+        if value_pending:
+            value_pending = False
+            continue
+        if argument.startswith("-"):
+            option, equals, _ = argument.partition("=")
+            value_pending = option in _VALUE_OPTIONS and not equals
+            continue
+        return argument not in COMMANDS
+    return True
+
+
+def _continuation_options(child: argparse.ArgumentParser) -> None:
+    retry = child.add_mutually_exclusive_group()
+    retry.add_argument(
+        "--retry",
+        action="store_true",
+        default=True,
+        help="include previous failed attempts (the default)",
+    )
+    retry.add_argument(
+        "--no-retry",
+        action="store_false",
+        dest="retry",
+        help="leave previous archive failures for a later run",
+    )
+    child.add_argument(
+        "--repair", action="store_true", help="restore missing or recorded-damaged acquisitions"
+    )
+
+
+def parser(*, automatic: bool = False) -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(
         prog="ytp",
         allow_abbrev=False,
+        usage="ytp [OPTIONS] URL\n       ytp [OPTIONS]\n       ytp COMMAND [OPTIONS]",
         description="Manage yt-dlp downloads, engines, and resumable local archives.",
-        epilog="Start with: ytp get URL   |   ytp archive CHANNEL_URL   |   ytp doctor",
+        epilog=(
+            "Start with: ytp URL. Repeat the same command to continue. "
+            "Inside an archive, ytp alone continues its saved source. "
+            "Explicit controls: get, archive, inspect, sync, retry, status, audit, adopt, "
+            "exclude, restore, engine, doctor, config, auth, run. "
+            "Use ytp COMMAND --help for details."
+        ),
     )
     root.add_argument("--version", action="version", version=f"ytp {__version__}")
     _common(root)
-    commands = root.add_subparsers(dest="command", required=True, parser_class=_Parser)
 
-    def command(name: str, help_text: str) -> argparse.ArgumentParser:
-        child = commands.add_parser(name, help=help_text, description=help_text)
-        _common(child, child=True)
-        return child
-
-    def source_options(child: argparse.ArgumentParser, *, output: bool = True) -> None:
-        child.add_argument("source", help="video, playlist, channel, or supported media URL")
+    def source_options(
+        child: argparse.ArgumentParser, *, output: bool = True, optional: bool = False
+    ) -> None:
+        child.add_argument(
+            "source",
+            nargs="?" if optional else None,
+            help="video, playlist, channel, or supported media URL",
+        )
         child.add_argument(
             "--as", dest="kind", choices=KINDS, default="auto", help="explicit source intent"
         )
@@ -81,8 +140,23 @@ def parser() -> argparse.ArgumentParser:
                 "--limit", type=_positive, help="limit acquisitions after complete discovery"
             )
 
+    if automatic:
+        source_options(root, optional=True)
+        _continuation_options(root)
+        root.set_defaults(command="auto")
+        return root
+
+    commands = root.add_subparsers(dest="command", required=True, parser_class=_Parser)
+
+    def command(name: str, help_text: str) -> argparse.ArgumentParser:
+        child = commands.add_parser(name, help=help_text, description=help_text)
+        _common(child, child=True)
+        return child
+
     source_options(command("get", "Download media without creating an archive"))
-    source_options(command("archive", "Create or update an archive for a source"))
+    archive = command("archive", "Create or continue a persistent archive for a source")
+    source_options(archive)
+    _continuation_options(archive)
     source_options(command("inspect", "Discover source items without downloading"), output=False)
     for name in ("sync", "retry"):
         child = command(
@@ -95,10 +169,7 @@ def parser() -> argparse.ArgumentParser:
         child.add_argument("--all", action="store_true", help="synchronize registered archives")
         child.add_argument("--recipe", choices=RECIPES, help="acquire a separate output variant")
         child.add_argument("--auth", help="override the archive's named auth profile for this run")
-        child.add_argument("--retry", action="store_true", help="include previous failed attempts")
-        child.add_argument(
-            "--repair", action="store_true", help="restore missing or recorded-damaged acquisitions"
-        )
+        _continuation_options(child)
         child.add_argument(
             "--plan", action="store_true", help="show proposed work without modifying the archive"
         )
@@ -253,17 +324,20 @@ def _has_failure(result: dict) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments and arguments[0].startswith(("http://", "https://")):
-        arguments.insert(0, "get")
+    if not arguments and not (Path.cwd() / ".ytp/archive.json").is_file():
+        parser(automatic=True).print_help()
+        return 0
     passthrough: tuple[str, ...] = ()
     if "--" in arguments:
         split = arguments.index("--")
         passthrough = tuple(arguments[split + 1 :])
         arguments = arguments[:split]
-    cli = parser()
+    cli = parser(automatic=_automatic_invocation(arguments))
     args = cli.parse_args(arguments)
-    if passthrough and args.command not in {"get", "archive", "sync", "retry", "run"}:
-        cli.error("arguments after -- are supported by get, archive, sync, retry, and run")
+    if passthrough and args.command not in {"auto", "get", "archive", "sync", "retry", "run"}:
+        cli.error(
+            "arguments after -- are supported with a source, get, archive, sync, retry, and run"
+        )
     try:
         # Initializing an explicitly named missing config is the sole exception
         # to fail-closed explicit config lookup.
@@ -287,8 +361,17 @@ def main(argv: list[str] | None = None) -> int:
         result: Any
         code = 0
         match args.command:
-            case "get" | "archive":
-                method = app.get if args.command == "get" else app.archive
+            case "auto" | "get" | "archive":
+                method = (
+                    app.acquire
+                    if args.command == "auto"
+                    else app.get
+                    if args.command == "get"
+                    else app.archive
+                )
+                continuation = (
+                    {"retry": args.retry, "repair": args.repair} if args.command != "get" else {}
+                )
                 result = method(
                     args.source,
                     kind=args.kind,
@@ -298,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
                     plan=args.plan,
                     limit=args.limit,
                     extra_args=passthrough,
+                    **continuation,
                 )
                 code = int(_has_failure(result))
             case "inspect":
@@ -315,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
                     try:
                         outcome = app.sync(
                             path,
-                            retry=args.retry or args.command == "retry",
+                            retry=args.retry,
                             repair=args.repair,
                             plan=args.plan,
                             auth=args.auth,

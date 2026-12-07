@@ -40,11 +40,17 @@ also includes the section, so one channel's videos and shorts archives remain
 distinct. Playlist occurrences are recorded separately from media identity: a
 repeated entry can have several positions while referring to one acquisition.
 
-`get` runs a job without creating an archive. `archive` creates or synchronizes
-persistent state. `sync` discovers again; `retry` uses known work. `status` and
-`audit` inspect local state without network access. A plan can perform discovery
-and initialize a needed engine, but does not download media or commit archive
-observations.
+`ytp URL` selects a one-off download for a video and persistent archiving for a
+channel, section, or playlist. A collection starts in the current directory by
+default and reuses its saved state on the same invocation. `ytp` alone continues
+the archive in the current directory. Pending and failed acquisitions are
+eligible on ordinary runs; `--no-retry` leaves failures alone for that invocation.
+
+Explicit `get` runs a job without creating an archive. `archive` creates or
+synchronizes persistent state. `sync` discovers again; `retry` uses known work.
+`status` and `audit` inspect local state without network access. A plan can perform
+discovery and initialize a needed engine, but does not download media or commit
+archive observations.
 
 Managed commands accept a bounded set of additional yt-dlp options. Output,
 state, configuration, and execution controls remain owned by YTP. `run -- ...`
@@ -161,7 +167,14 @@ proof of the original download. ffprobe checks readable media structure, not
 every decoded frame.
 
 Adoption indexes existing information sidecars and media without reorganizing
-the user's files. A legacy yt-dlp download ledger is preserved as historical
+the user's files. Initial automatic adoption is restricted to discovered item
+identities and baseline output intent. Its pending phase, eligible identities,
+authentication reference, and effective recipe options are saved when the
+archive is created. An interrupted first pass can resume without treating the
+remaining legacy files as new downloads. Existing nested archives retain their
+own files and state.
+
+Explicit adoption can preserve a legacy yt-dlp download ledger as historical
 evidence; its entries alone do not mark local acquisitions complete. Database
 loss is reported explicitly. YTP does not silently reconstruct exclusions,
 attempt history, or verification state from filenames.

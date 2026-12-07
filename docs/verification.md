@@ -32,10 +32,11 @@ checks the package metadata and source/wheel construction through
 | Area | Evidence exercised |
 | --- | --- |
 | Source intent | Video/playlist ambiguity, channel sections, normalization, and invalid inputs. |
+| Normal workflow | Bare URL dispatch, current-directory archives, no-source continuation, saved authentication and output options, default failure retries, and nonmutating plans. |
 | Managed engine | Activation after validation, failure preserving the current engine, immutable running commands, pins, rollback, offline behavior, and updater races. |
 | Subprocess boundary | Argument vectors, structured events, bounded output, interruption, return status, and artifact checks; native Windows Job Object tests exercise descendant cleanup and failed assignment. |
 | Actual yt-dlp | Local HTTP media fixtures, acquisition and sidecars, recipes, metadata-only behavior, repeat runs, and end-to-end archive work. |
-| Durable state | Duplicate occurrences, separate acquisition variants, exclusions, interrupted attempts, adoption, repair journals, and path containment. |
+| Durable state | Duplicate occurrences, separate acquisition variants, exclusions, interrupted attempts, filtered adoption, nested archive ownership, repair journals, changed symlink boundaries, and structured database errors. |
 | Verification | Changed-size evidence, checksum baselines and mismatches, independent probe findings, and weaker checks preserving known failures. |
 | CLI and configuration | Typed TOML errors, explicit-path behavior, nested command flags, read-only commands, JSON/progress separation, authentication references, and dependency diagnostics. |
 

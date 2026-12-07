@@ -50,7 +50,7 @@ recipe = "original"
 # ffmpeg_location = "/path/to/ffmpeg/bin"
 
 [archive]
-# root = "/path/to/archives"  # otherwise create below the current directory
+# root = "/path/to/archives"  # otherwise use the current directory itself
 attempt_delay = 2.0
 failure_threshold = 3
 subtitle_languages = ["en.*"]

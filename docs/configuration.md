@@ -33,7 +33,9 @@ browser = "firefox"
 
 Relative TOML paths resolve against that file's directory. `--to` overrides
 configured destinations. One-off jobs otherwise use the current directory;
-archives create a source directory below it. Sync requires an existing marker
+archives use the current directory itself unless an archive root is explicitly
+configured. That configured root contains source-specific directories. Continuing
+an archive with `ytp` alone or `sync` requires an existing marker
 and database and does not recreate an absent or unmounted archive.
 
 ## Locations
@@ -80,8 +82,9 @@ A profile has exactly one method. `auth list` shows names/methods. `auth remove`
 removes a local reference; if the same name also has a TOML definition, that
 configured fallback becomes visible again.
 
-`archive --auth NAME` saves the profile name in the archive. `sync --auth NAME`
-overrides it for that run. Browser extraction occurs through yt-dlp and can be
+`ytp CHANNEL_URL --auth NAME` and `archive --auth NAME` save the profile name in
+the archive. `ytp --auth NAME` or `sync --auth NAME` overrides it for that run.
+Browser extraction occurs through yt-dlp and can be
 repeated by the current per-item execution model. A separately maintained
 exported cookies file can avoid that overhead on large runs. Cookies do not
 guarantee access through every age, membership, bot, or platform restriction.
