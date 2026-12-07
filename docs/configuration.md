@@ -1,0 +1,121 @@
+# Configuration
+
+YTP starts with defaults. `config path` reports the TOML path, `config init`
+creates a commented file without overwriting one, and `config show` reports
+resolved settings. Explicitly requested missing files, unknown settings, and
+invalid types are errors.
+
+```toml
+schema_version = 1
+
+[engine]
+provider = "managed"
+channel = "stable"
+auto_update = true
+update_interval_hours = 24
+# pin = "EXACT_VERSION"
+# plugin_dirs = ["/path/to/explicit/plugin-root"]
+
+[download]
+recipe = "original"
+# directory = "/path/to/downloads"
+# ffmpeg_location = "/path/to/ffmpeg/bin"
+
+[archive]
+# root = "/path/to/archives"
+attempt_delay = 2.0
+failure_threshold = 3
+subtitle_languages = ["en.*"]
+
+[auth.personal]
+browser = "firefox"
+```
+
+Relative TOML paths resolve against that file's directory. `--to` overrides
+configured destinations. One-off jobs otherwise use the current directory;
+archives create a source directory below it. Sync requires an existing marker
+and database and does not recreate an absent or unmounted archive.
+
+## Locations
+
+| Setting | Default |
+| --- | --- |
+| Windows config | `%APPDATA%/ytp/config.toml` |
+| Linux/macOS config | `$XDG_CONFIG_HOME/ytp/config.toml`, or `~/.config/ytp/config.toml` |
+| Windows data | `%LOCALAPPDATA%/ytp` |
+| macOS data | `~/Library/Application Support/ytp` |
+| Linux data | `$XDG_DATA_HOME/ytp`, or `~/.local/share/ytp` |
+
+`YTP_CONFIG` or `--config FILE` selects configuration. `YTP_DATA_DIR` or
+`--data-dir DIR` selects local engine, policy, auth-reference, registry, and
+receipt storage. Ancestor project configuration is not implicitly loaded.
+Managed installation disables ambient uv configuration while retaining relevant
+proxy/certificate environment settings.
+
+Engine commands persist explicit pin/channel choices in local `policy.json`;
+that policy overrides TOML defaults. `engine unpin` removes the active pin.
+Qualified old generations are retained so active runs keep working. They are
+not automatically garbage-collected in this release.
+
+## System provider and plugins
+
+```toml
+[engine]
+provider = "system"
+executable = "/path/to/yt-dlp"
+```
+
+The system provider checks the executable without updating or replacing it.
+Its runtime and JavaScript support remain the external installer's responsibility.
+Explicit plugin directories follow [yt-dlp's plugin
+layout](https://github.com/yt-dlp/yt-dlp#plugins). Ambient plugin discovery is
+disabled. Plugins are executable code and require deliberate configuration;
+YTP does not automatically install third-party plugin packages or their dependencies.
+
+## Authentication references
+
+`auth set NAME --browser BROWSER` accepts yt-dlp's browser specification.
+`auth set NAME --cookies FILE` references an existing Netscape cookies file.
+A profile has exactly one method. `auth list` shows names/methods. `auth remove`
+removes a local reference; if the same name also has a TOML definition, that
+configured fallback becomes visible again.
+
+`archive --auth NAME` saves the profile name in the archive. `sync --auth NAME`
+overrides it for that run. Browser extraction occurs through yt-dlp and can be
+repeated by the current per-item execution model. A separately maintained
+exported cookies file can avoid that overhead on large runs. Cookies do not
+guarantee access through every age, membership, bot, or platform restriction.
+
+## Extra options and variants
+
+Managed arguments after `--` allow explicit format selection/sorting, subtitle
+languages/formats, selected sidecar/embed flags, rate limits, and size limits.
+The exact allowlist is in `runner.validate_extra_args`. Abbreviations and compact
+short forms are rejected. Paths, configuration loading, execution hooks, source
+expansion, archive files, and completion printing stay under YTP's control.
+
+Archive output options persist per base recipe. Changed options create a
+fingerprinted acquisition variant; files from unrelated intent cannot satisfy
+it. A plain later sync keeps the saved options. Equivalent-but-different argument
+vectors may conservatively create different variants. Storage is not deduplicated
+across variants. One-off nondefault recipes/options also get distinct filenames.
+
+## Output, exit status, and history
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Requested work, local read, or plan completed |
+| `1` | Partial discovery, acquisition failure, circuit stop, or audit issues |
+| `2` | Invalid input/configuration, missing dependency/state, or command error |
+| `130` | User interruption |
+
+Raw `run` preserves the child exit code. Managed `--json` emits one document with
+`schema_version = 1` on stdout; progress goes to stderr. Raw execution inherits
+yt-dlp's streams and rejects managed `--json`.
+
+`--offline` refuses network workflows. Status, audit, configuration, and local
+engine status already operate offline. `--no-history` disables that invocation's
+optional receipt. The last 20 compact receipts are retained by default, without
+raw stderr, cookie contents, full argument vectors, or format URLs. Redaction is
+best-effort. Archives contain source URLs, metadata, titles, and local paths;
+review them before sharing.

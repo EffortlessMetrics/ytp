@@ -1,0 +1,844 @@
+"""The yt-dlp CLI boundary: explicit arguments, bounded logs, verified outputs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import signal
+import subprocess
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path, PureWindowsPath
+from typing import Any
+
+from .common import FileLock, YTPError, redact, safe_relative, sanitize_text
+from .sources import SECTIONS, item_from_info, normalize_source
+
+
+class RunnerError(YTPError):
+    pass
+
+
+# "compatible" prefers H.264/AAC but does not silently transcode to force them.
+# Record the actual artifact: an MP4 container alone is no codec guarantee.
+RECIPES: dict[str, tuple[str, ...]] = {
+    "original": ("--format", "bv*+ba/b", "--merge-output-format", "mkv"),
+    "mkv": ("--format", "bv*+ba/b", "--merge-output-format", "mkv", "--remux-video", "mkv"),
+    "compatible": (
+        "--merge-output-format",
+        "mp4",
+        "--remux-video",
+        "mp4",
+        "--format-sort",
+        "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac",
+    ),
+    "audio": ("--format", "ba/b", "--extract-audio", "--audio-format", "best"),
+    "mp3": ("--format", "ba[acodec^=mp3]/ba/b", "--extract-audio", "--audio-format", "mp3"),
+    "metadata": ("--skip-download", "--ignore-no-formats-error"),
+}
+
+_EXTRA_VALUES = {
+    "--format",
+    "-f",
+    "--format-sort",
+    "-S",
+    "--sub-langs",
+    "--sub-format",
+    "--limit-rate",
+    "-r",
+    "--max-filesize",
+    "--min-filesize",
+}
+_EXTRA_FLAGS = {
+    "--write-description",
+    "--no-write-description",
+    "--write-subs",
+    "--write-auto-subs",
+    "--no-write-subs",
+    "--no-write-auto-subs",
+    "--write-thumbnail",
+    "--no-write-thumbnail",
+    "--embed-metadata",
+    "--no-embed-metadata",
+    "--embed-thumbnail",
+    "--no-embed-thumbnail",
+    "--embed-subs",
+    "--no-embed-subs",
+}
+_AUTH_VALUES = {
+    "--cookies",
+    "--cookies-from-browser",
+    "--username",
+    "--password",
+    "--video-password",
+    "--netrc-location",
+    "--proxy",
+    "--user-agent",
+    "--referer",
+    "--add-header",
+    "--extractor-args",
+}
+_AUTH_FLAGS = {"--netrc", "--geo-bypass"}
+_MAX_LINE = 8 * 1024 * 1024
+_MAX_TAIL = 64 * 1024
+_INFO_PREFIX = "__YTP_INFO__"
+_FILE_PREFIX = "__YTP_FILE__"
+_DONE_PREFIX = "__YTP_DONE__"
+_INFO_TEMPLATE = "%(.{id,extractor_key,webpage_url,title,live_status,filename,infojson_filename})j"
+_FILE_TEMPLATE = "%(.{id,extractor_key,filepath,infojson_filename})j"
+
+
+def validate_extra_args(arguments: Sequence[str], *, auth: bool = False) -> list[str]:
+    """Managed commands have a small escape hatch; unrestricted options use run.
+
+    An allowlist also rejects yt-dlp's abbreviated long options and compact short
+    forms, which otherwise bypass a blacklist of output/configuration switches.
+    """
+    values = _AUTH_VALUES if auth else _EXTRA_VALUES
+    flags = _AUTH_FLAGS if auth else _EXTRA_FLAGS
+    result = list(arguments)
+    index = 0
+    while index < len(result):
+        arg = result[index]
+        option, separator, _ = arg.partition("=")
+        if option in flags and not separator:
+            index += 1
+        elif option in values:
+            if separator:
+                index += 1
+            elif index + 1 < len(result) and not result[index + 1].startswith("--"):
+                index += 2
+            else:
+                raise RunnerError(f"{option} requires a value.")
+        else:
+            raise RunnerError(
+                f"Option {sanitize_text(option)!r} is not supported in managed jobs; use `ytp run`."
+            )
+    return result
+
+
+def _absolute_auth_paths(arguments: Sequence[str]) -> list[str]:
+    """Anchor explicit files before a download child changes working directory."""
+    result = validate_extra_args(arguments, auth=True)
+    for index, argument in enumerate(result):
+        option, separator, value = argument.partition("=")
+        if option not in {"--cookies", "--netrc-location"}:
+            continue
+        if separator:
+            result[index] = f"{option}={Path(value).expanduser().resolve()}"
+        else:
+            result[index + 1] = str(Path(result[index + 1]).expanduser().resolve())
+    return result
+
+
+def classify_error(message: str) -> str:
+    """A provisional diagnosis of upstream text, never an irreversible decision."""
+    lower = message.lower().replace("’", "'")
+    groups = (
+        (
+            "disk",
+            (
+                "no space left",
+                "disk full",
+                "permission denied",
+                "read-only file system",
+                "file name too long",
+            ),
+        ),
+        ("rate_limit", ("http error 429", "too many requests", "rate limit")),
+        (
+            "bot",
+            ("confirm you're not a bot", "confirm you are not a bot", "not a bot", "bot challenge"),
+        ),
+        ("members", ("members-only", "members only", "join this channel", "membership")),
+        ("age", ("confirm your age", "age-restricted", "age restricted")),
+        (
+            "auth",
+            (
+                "login required",
+                "sign in",
+                "log in",
+                "authentication",
+                "cookies are no longer valid",
+            ),
+        ),
+        (
+            "unavailable",
+            (
+                "video unavailable",
+                "private video",
+                "has been removed",
+                "video is unavailable",
+                "not available in your country",
+                "http error 404",
+                "this video has been deleted",
+            ),
+        ),
+        (
+            "network",
+            (
+                "timed out",
+                "timeout",
+                "connection reset",
+                "connection refused",
+                "temporary failure",
+                "unable to resolve",
+                "name or service not known",
+                "network is unreachable",
+                "http error 5",
+            ),
+        ),
+        (
+            "extractor",
+            (
+                "unable to extract",
+                "no video formats",
+                "requested format is not available",
+                "unsupported url",
+                "signature extraction failed",
+                "nsig extraction failed",
+            ),
+        ),
+    )
+    for category, phrases in groups:
+        if any(phrase in lower for phrase in phrases):
+            return category
+    return "unknown"
+
+
+@dataclass
+class Discovery:
+    items: list[dict] = field(default_factory=list)
+    source_id: str | None = None
+    source_kind: str = "video"
+    source_url: str = ""
+    complete: bool = True
+    errors: list[dict] = field(default_factory=list)
+    scopes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _ProcessResult:
+    returncode: int
+    stderr: str
+    oversized: bool = False
+    timed_out: bool = False
+
+
+def _stop_process(process: subprocess.Popen, *, grace: float = 3.0) -> None:
+    """Interrupt the entire download process group, then bound the wait."""
+    if os.name == "nt" and process.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            os.killpg(process.pid, signal.SIGINT)
+    except OSError, ValueError:
+        pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        process.poll()
+        if os.name == "nt":
+            alive = process.returncode is None
+        else:
+            try:
+                os.killpg(process.pid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+        if not alive:
+            return
+        time.sleep(0.05)
+    if os.name == "nt":
+        # A detached/no-console parent cannot deliver CTRL_BREAK. taskkill /T
+        # supplies a bounded tree fallback instead of leaving FFmpeg running.
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except OSError, subprocess.TimeoutExpired:
+            process.kill()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait(timeout=5)
+
+
+def run_raw(command: Sequence[str]) -> int:
+    """Pass a native argument vector and terminal through, retaining cancellation."""
+    options: dict[str, Any] = {}
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        options["start_new_session"] = True
+    try:
+        process = subprocess.Popen(list(command), **options)
+    except OSError as error:
+        raise RunnerError(f"Could not start yt-dlp: {redact(str(error))}") from error
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        _stop_process(process)
+        return 130
+
+
+class Runner:
+    def __init__(
+        self,
+        command: Sequence[str],
+        version: str = "unknown",
+        *,
+        ffmpeg_location: str | None = None,
+    ):
+        if not command:
+            raise RunnerError("An engine command is required.")
+        self.command = tuple(str(part) for part in command)
+        self.version = version
+        self.ffmpeg_location = ffmpeg_location
+
+    def _base_args(self) -> list[str]:
+        args = [
+            "--ignore-config",
+            "--no-colors",
+            "--encoding",
+            "utf-8",
+            "--socket-timeout",
+            "30",
+            "--retries",
+            "3",
+            "--fragment-retries",
+            "3",
+            "--extractor-retries",
+            "3",
+            "--retry-sleep",
+            "http:exp=5:60",
+            "--retry-sleep",
+            "fragment:exp=5:60",
+            "--retry-sleep",
+            "extractor:exp=5:60",
+        ]
+        if self.ffmpeg_location:
+            args += ["--ffmpeg-location", self.ffmpeg_location]
+        return args
+
+    def _run(
+        self,
+        args: Sequence[str],
+        *,
+        on_stdout: Callable[[str], None],
+        progress: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+        cwd: Path | None = None,
+    ) -> _ProcessResult:
+        options: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+            "cwd": cwd,
+        }
+        if os.name == "nt":
+            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            options["start_new_session"] = True
+        try:
+            process = subprocess.Popen([*self.command, *args], **options)
+        except OSError as error:
+            raise RunnerError(f"Could not start yt-dlp: {redact(str(error))}") from error
+        messages: queue.Queue = queue.Queue(maxsize=128)
+
+        def read_pipe(pipe: Any, label: str) -> None:
+            try:
+                while chunk := pipe.readline(_MAX_LINE + 1):
+                    oversized = len(chunk) > _MAX_LINE and not chunk.endswith("\n")
+                    if oversized:
+                        while chunk and not chunk.endswith("\n"):
+                            chunk = pipe.readline(_MAX_LINE + 1)
+                        messages.put((label, "", True))
+                    else:
+                        messages.put((label, chunk.rstrip("\r\n"), False))
+            finally:
+                messages.put((label, None, False))
+
+        threads = [
+            threading.Thread(target=read_pipe, args=(process.stdout, "out"), daemon=True),
+            threading.Thread(target=read_pipe, args=(process.stderr, "err"), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        ended = 0
+        tail: deque[str] = deque()
+        tail_size = 0
+        oversized = False
+        timed_out = False
+        started = time.monotonic()
+        try:
+            while ended < 2:
+                if timeout is not None and time.monotonic() - started >= timeout:
+                    timed_out = True
+                    _stop_process(process)
+                    timeout = None
+                try:
+                    label, line, too_big = messages.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    ended += 1
+                    continue
+                if too_big:
+                    oversized = True
+                    continue
+                if label == "out":
+                    on_stdout(line)
+                else:
+                    safe = redact(line)
+                    tail.append(safe)
+                    tail_size += len(safe)
+                    while tail_size > _MAX_TAIL and tail:
+                        tail_size -= len(tail.popleft())
+                    if progress:
+                        progress(safe)
+            return _ProcessResult(process.wait(), "\n".join(tail), oversized, timed_out)
+        except BaseException:
+            _stop_process(process)
+            raise
+        finally:
+            # Drain before joining: a producer may otherwise remain blocked on a
+            # full queue when the consumer was interrupted.
+            while any(thread.is_alive() for thread in threads):
+                try:
+                    messages.get(timeout=0.1)
+                except queue.Empty:
+                    pass
+                for thread in threads:
+                    thread.join(timeout=0.01)
+            if process.stdout:
+                process.stdout.close()
+            if process.stderr:
+                process.stderr.close()
+
+    def discover(
+        self,
+        source: str,
+        *,
+        kind: str = "auto",
+        auth_args: Sequence[str] = (),
+        progress: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Discovery:
+        target = normalize_source(source, kind)
+        result = Discovery(
+            source_id=target.source_id, source_kind=target.kind, source_url=target.url
+        )
+        channel_ids: set[str] = set()
+        for url in target.targets:
+            section = url.rsplit("/", 1)[-1] if target.kind == "channel" else target.section
+            if section not in SECTIONS:
+                section = None
+            result.scopes.append(url)
+            malformed = 0
+            count_before = len(result.items)
+
+            def consume(
+                line: str,
+                section: str | None = section,
+                url: str = url,
+                count_before: int = count_before,
+            ) -> None:
+                nonlocal malformed
+                try:
+                    info = json.loads(line)
+                except ValueError:
+                    if line.strip():
+                        malformed += 1
+                    return
+                if not isinstance(info, dict) or not info.get("id"):
+                    malformed += 1
+                    return
+                item = item_from_info(
+                    info,
+                    section=section,
+                    source_url=url,
+                    position=len(result.items) - count_before + 1,
+                )
+                if not item["webpage_url"]:
+                    malformed += 1
+                    return
+                result.items.append(item)
+                if target.kind in {"channel", "section"} and item.get("channel_id"):
+                    channel_ids.add(str(item["channel_id"]))
+                elif target.kind == "playlist" and item.get("playlist_id"):
+                    result.source_id = str(item["playlist_id"])
+
+            args = [
+                *self._base_args(),
+                "--flat-playlist",
+                "--dump-json",
+                "--skip-download",
+                "--no-abort-on-error",
+                "--no-warnings",
+                "--lazy-playlist",
+                "--no-playlist" if target.kind == "video" else "--yes-playlist",
+                *validate_extra_args(auth_args, auth=True),
+                "--",
+                url,
+            ]
+            process = self._run(args, on_stdout=consume, progress=progress, timeout=timeout)
+            identity_conflict = len(channel_ids) > 1 or bool(
+                target.source_id and channel_ids and target.source_id not in channel_ids
+            )
+            if identity_conflict:
+                result.complete = False
+                result.errors.append(
+                    {
+                        "scope": url,
+                        "category": "identity",
+                        "message": (
+                            "Channel observations disagree about the source identity; "
+                            "no source was rebound."
+                        ),
+                        "returncode": process.returncode,
+                    }
+                )
+                break
+            # Missing optional tabs are observations, not evidence of a broken
+            # channel scan. Only the extractor's narrow tab-absence message is
+            # tolerated; authentication/transport/format failures are not.
+            missing_tab = (
+                target.kind == "channel"
+                and not result.items[count_before:]
+                and "does not have a" in process.stderr.lower()
+                and "tab" in process.stderr.lower()
+            )
+            if process.returncode or malformed or process.oversized or process.timed_out:
+                category = "missing_section" if missing_tab else classify_error(process.stderr)
+                result.errors.append(
+                    {
+                        "scope": url,
+                        "category": category,
+                        "message": process.stderr[-4000:] or "Invalid discovery output",
+                        "returncode": process.returncode,
+                    }
+                )
+                if not missing_tab:
+                    result.complete = False
+                if category in {"bot", "rate_limit", "disk"}:
+                    # Further tabs use the same site/access context; probing
+                    # them immediately would multiply a known block.
+                    break
+        if target.kind == "channel" and not result.items and result.errors:
+            result.complete = False
+        if len(channel_ids) == 1 and not any(
+            error["category"] == "identity" for error in result.errors
+        ):
+            result.source_id = next(iter(channel_ids))
+        return result
+
+    def download(
+        self,
+        source: str,
+        dest: Path,
+        *,
+        recipe: str = "original",
+        output_template: str | None = None,
+        archive_file: Path | None = None,
+        auth_args: Sequence[str] = (),
+        extra_args: Sequence[str] = (),
+        progress: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """Serialize cooperating downloads that share a destination and partials."""
+        dest = Path(dest).resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        lock_path = dest / ".ytp-download.lock"
+        safe_relative(dest, lock_path)
+        with FileLock(lock_path):
+            return self._download_unlocked(
+                source,
+                dest,
+                recipe=recipe,
+                output_template=output_template,
+                archive_file=archive_file,
+                auth_args=auth_args,
+                extra_args=extra_args,
+                progress=progress,
+                timeout=timeout,
+            )
+
+    def _download_unlocked(
+        self,
+        source: str,
+        dest: Path,
+        *,
+        recipe: str = "original",
+        output_template: str | None = None,
+        archive_file: Path | None = None,
+        auth_args: Sequence[str] = (),
+        extra_args: Sequence[str] = (),
+        progress: Callable[[str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        if recipe not in RECIPES:
+            raise RunnerError(f"Unknown recipe: {recipe}")
+        normalized = normalize_source(source)
+        if normalized.kind != "video":
+            raise RunnerError("Resolve a collection with discover before downloading its items.")
+        dest = Path(dest).resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        variant = ""
+        if recipe != "original" or extra_args:
+            digest = hashlib.sha256(
+                json.dumps([1, recipe, list(extra_args)]).encode("utf-8")
+            ).hexdigest()[:12]
+            variant = f" [{recipe}-{digest}]"
+        source_identity = ""
+        if normalized.source_id is None:
+            # Generic extractor IDs can be only a basename. Preserve distinct
+            # HTTP sources even when both are reported as Generic/fixture.
+            # Exact URLs are conservative: changing a signed URL may yield a
+            # separate file rather than silently reusing unrelated bytes.
+            source_digest = hashlib.sha256(normalized.url.encode("utf-8")).hexdigest()[:12]
+            source_identity = f" [source-{source_digest}]"
+        template = output_template or (
+            f"%(extractor_key)s - %(title).120B [%(id)s]{source_identity}{variant}.%(ext)s"
+        )
+        if (
+            template == "-"
+            or Path(template).is_absolute()
+            or PureWindowsPath(template).drive
+            or ".." in template.replace("\\", "/").split("/")
+            or ":" in template
+        ):
+            raise RunnerError("Managed output templates must remain relative to the destination.")
+        # Validate literal directory components and existing symlinks before the
+        # child can write. Dynamic field values are sanitized by yt-dlp.
+        safe_relative(dest, dest / template)
+        safe_relative(dest, dest / ".ytp-partials")
+        # yt-dlp expands environment variables before output-template fields.
+        # Planned stems already contain literal titles, so "$VARIABLE" must
+        # become a literal *after* that expansion. Doubling dollars is not an
+        # escape in os.path.expandvars and can still expand the second dollar.
+        template = template.replace("$", "%(__ytp_literal_dollar|$)s")
+        events: dict[str, list[dict]] = {"info": [], "file": [], "done": []}
+        diagnostics: deque[str] = deque(maxlen=100)
+        malformed = False
+
+        def consume(line: str) -> None:
+            nonlocal malformed
+            for prefix, category in (
+                (_INFO_PREFIX, "info"),
+                (_FILE_PREFIX, "file"),
+                (_DONE_PREFIX, "done"),
+            ):
+                if line.startswith(prefix):
+                    try:
+                        value = json.loads(line[len(prefix) :])
+                        if not isinstance(value, dict):
+                            raise ValueError("Not an object")
+                        events[category].append(value)
+                    except ValueError:
+                        malformed = True
+                    return
+            if line:
+                safe = redact(line)
+                diagnostics.append(safe[-2000:])
+                if progress:
+                    progress(safe)
+
+        args = [
+            *self._base_args(),
+            "--no-playlist",
+            "--no-simulate",
+            "--continue",
+            "--part",
+            "--no-overwrites",
+            "--abort-on-unavailable-fragments",
+            "--concurrent-fragments",
+            "1",
+            "--paths",
+            "home:.",
+            "--paths",
+            "temp:.ytp-partials",
+            "--output",
+            template,
+            "--windows-filenames",
+            "--no-write-playlist-metafiles",
+            "--write-info-json",
+            "--write-description",
+            "--write-thumbnail",
+            "--write-subs",
+            "--sub-langs",
+            "en.*",
+            "--sleep-requests",
+            "1",
+            "--sleep-subtitles",
+            "2",
+            "--match-filter",
+            "live_status !=? is_live & live_status !=? is_upcoming & live_status !=? post_live",
+            "--newline",
+            "--progress",
+            "--progress-delta",
+            "1",
+            "--print",
+            f"before_dl:{_INFO_PREFIX}{_INFO_TEMPLATE}",
+            "--print",
+            f"after_move:{_FILE_PREFIX}{_FILE_TEMPLATE}",
+            "--print",
+            f"after_video:{_DONE_PREFIX}" + "%(.{id,extractor_key})j",
+            *RECIPES[recipe],
+            *validate_extra_args(extra_args),
+            *_absolute_auth_paths(auth_args),
+            "--no-quiet",
+        ]
+        if archive_file is not None and recipe != "metadata":
+            ledger = Path(archive_file).resolve()
+            try:
+                ledger_argument = os.path.relpath(ledger, dest)
+            except ValueError:
+                # Different Windows drives cannot be represented relatively.
+                ledger_argument = str(ledger)
+            args += ["--download-archive", ledger_argument]
+        args += ["--", normalized.url]
+        process = self._run(args, on_stdout=consume, progress=progress, timeout=timeout, cwd=dest)
+        diagnostic = "\n".join([*diagnostics, process.stderr])
+        artifacts: list[dict] = []
+        invalid_path = False
+        seen: set[str] = set()
+        missing_required = False
+
+        def add_artifact(value: object, role: str) -> None:
+            nonlocal invalid_path
+            if not isinstance(value, str) or not value:
+                return
+            path = Path(value)
+            if not path.is_absolute():
+                path = dest / path
+            try:
+                safe_relative(dest, path)
+            except YTPError:
+                invalid_path = True
+                return
+            path = path.resolve()
+            if path.is_file() and path.stat().st_size > 0 and str(path) not in seen:
+                artifacts.append({"path": str(path), "role": role, "size": path.stat().st_size})
+                seen.add(str(path))
+
+        for event in events["file"]:
+            add_artifact(event.get("filepath"), "media")
+            value = event.get("filepath")
+            if not isinstance(value, str) or not value:
+                missing_required = True
+            else:
+                path = Path(value)
+                if not path.is_absolute():
+                    path = dest / path
+                if str(path.resolve()) not in seen:
+                    missing_required = True
+        for event in events["info"] + events["file"]:
+            info_path = event.get("infojson_filename")
+            if not info_path and isinstance(event.get("filename"), str):
+                info_path = str(Path(event["filename"]).with_suffix(".info.json"))
+            add_artifact(info_path, "infojson")
+            if recipe == "metadata":
+                if not isinstance(info_path, str) or not info_path:
+                    missing_required = True
+                else:
+                    path = Path(info_path)
+                    if not path.is_absolute():
+                        path = dest / path
+                    if str(path.resolve()) not in seen:
+                        missing_required = True
+            if isinstance(info_path, str) and info_path.endswith(".info.json"):
+                info_file = Path(info_path)
+                if not info_file.is_absolute():
+                    info_file = dest / info_file
+                prefix = info_file.name.removesuffix(".info.json")
+                # Sidecars are optional companions, never the success marker for
+                # a media recipe. No recursive directory scan per item.
+                if info_file.parent.is_dir():
+                    for candidate in info_file.parent.iterdir():
+                        if not candidate.name.startswith(prefix + "."):
+                            continue
+                        if candidate.suffix.lower() in {".vtt", ".srt", ".ass", ".lrc", ".ttml"}:
+                            add_artifact(str(candidate), "subtitle")
+                        elif candidate.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+                            add_artifact(str(candidate), "thumbnail")
+                        elif candidate.suffix == ".description":
+                            add_artifact(str(candidate), "description")
+
+        required_role = "infojson" if recipe == "metadata" else "media"
+        required = any(artifact["role"] == required_role for artifact in artifacts)
+        success = (
+            process.returncode == 0
+            and required
+            and events["done"]
+            and not malformed
+            and not process.oversized
+            and not invalid_path
+            and not process.timed_out
+            and not missing_required
+        )
+        if success:
+            status, category, message = (
+                ("metadata" if recipe == "metadata" else "complete"),
+                None,
+                None,
+            )
+        elif "does not pass filter" in diagnostic.lower() and not events["info"]:
+            status, category, message = (
+                "deferred",
+                "live",
+                "Live or processing media is deferred until a later sync.",
+            )
+        elif (
+            process.returncode == 0
+            and not events["info"]
+            and archive_file
+            and "already been recorded" in diagnostic.lower()
+        ):
+            status, category, message = (
+                "skipped",
+                "ledger",
+                "The upstream ledger skipped this item; local media was not verified.",
+            )
+        else:
+            status = "failed"
+            category = "network" if process.timed_out else classify_error(diagnostic)
+            message = diagnostic[-4000:] or "yt-dlp did not produce a verified completed artifact."
+            if invalid_path:
+                category, message = (
+                    "protocol",
+                    "The engine reported a path outside the destination.",
+                )
+            elif malformed or process.oversized:
+                category, message = (
+                    "protocol",
+                    "The engine emitted an invalid or oversized structured event.",
+                )
+            elif process.timed_out:
+                message = "The item exceeded its execution timeout; partial files are retained."
+        item = item_from_info(events["info"][0]) if events["info"] else {}
+        return {
+            "status": status,
+            "returncode": process.returncode,
+            "artifacts": artifacts,
+            "error_category": category,
+            "error_message": message,
+            "engine_version": self.version,
+            "item": item,
+        }

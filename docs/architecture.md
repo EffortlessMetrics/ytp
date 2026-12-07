@@ -1,0 +1,179 @@
+# Architecture
+
+YTP manages yt-dlp jobs and local archives. yt-dlp owns extraction, format
+selection, transfer, and post-processing. YTP owns explicit user intent, engine
+selection, persistent work state, and the evidence needed to resume or repair an
+archive.
+
+This document describes the implementation in `0.1.0a1`. The Python package is an
+application; its internal classes are not a stable public Python API.
+
+## Components and ownership
+
+| Component | Responsibility |
+| --- | --- |
+| [`cli.py`](../src/ytp/cli.py) | Commands, exit status, human output, and versioned JSON envelopes. Progress goes to stderr. |
+| [`config.py`](../src/ytp/config.py) | Typed TOML validation, application paths, and named authentication references. |
+| [`sources.py`](../src/ytp/sources.py) | URL normalization and explicit video, playlist, channel, or section intent. |
+| [`engine.py`](../src/ytp/engine.py), [`_update.py`](../src/ytp/_update.py) | Managed engine generations, local version policy, activation, rollback, and a bounded background updater. |
+| [`runner.py`](../src/ytp/runner.py) | The yt-dlp subprocess boundary, recipes, structured output parsing, cancellation, and provisional error classification. |
+| [`service.py`](../src/ytp/service.py) | Discovery, acquisition planning, archive synchronization, retries, receipts, and stopping after shared failures. |
+| [`archive.py`](../src/ytp/archive.py) | Archive identity, SQLite state, artifact evidence, adoption, audit, exclusions, and recoverable repair. |
+| [`dependencies.py`](../src/ytp/dependencies.py) | Local FFmpeg and ffprobe resolution and bounded version checks. |
+| [`common.py`](../src/ytp/common.py) | Advisory locks, atomic JSON replacement, path containment, and diagnostic redaction. |
+
+The application uses Python 3.15 or newer. uv installs dependencies and builds
+the package through `uv_build`; Ruff and ty check the code. yt-dlp runs in a
+separate process and, for the managed provider, a separate environment. The YTP
+application does not import yt-dlp's internal extraction API.
+
+## Intent is explicit
+
+A YouTube watch URL containing both a video ID and a playlist ID selects the
+video by default. `--as playlist` changes that request. A channel root discovers
+the videos, shorts, and streams tabs; a section URL selects that section. The
+observed section comes from the requested surface, not a duration or title
+heuristic.
+
+Channel identity can use the stable channel ID after discovery. Section identity
+also includes the section, so one channel's videos and shorts archives remain
+distinct. Playlist occurrences are recorded separately from media identity: a
+repeated entry can have several positions while referring to one acquisition.
+
+`get` runs a job without creating an archive. `archive` creates or synchronizes
+persistent state. `sync` discovers again; `retry` uses known work. `status` and
+`audit` inspect local state without network access. A plan can perform discovery
+and initialize a needed engine, but does not download media or commit archive
+observations.
+
+Managed commands accept a bounded set of additional yt-dlp options. Output,
+state, configuration, and execution controls remain owned by YTP. `run -- ...`
+provides direct argument forwarding when the caller needs the wider yt-dlp CLI.
+Explicit native configuration files are supported there; ambient yt-dlp
+configuration does not silently change a managed job.
+
+## Engine generations
+
+The managed provider creates each virtual environment at its permanent path.
+It installs yt-dlp, its default dependency set including EJS, and Deno, then
+checks local startup and required CLI capabilities. A ready manifest records
+the observed versions and interpreter location. Only then does an atomic state
+replacement select the generation for new jobs.
+
+Python installations used by these environments live under YTP's engine home.
+Their lifetime does not depend on the application's own uv tool environment.
+Virtual environments are not renamed after installation, consistent with
+[Python's documented environment portability limits](https://docs.python.org/3.15/library/venv.html).
+
+A running job keeps one immutable engine command. The background worker checks
+official PyPI metadata after the configured interval and prepares a new
+generation when yt-dlp changes. An update never replaces the files of the active
+generation. A failed check or installation preserves the current engine and
+records the failure for local inspection. An explicit update can also refresh
+the dependency stack at the selected yt-dlp version.
+
+Pins suppress automatic upgrades. Manual rollback selects and pins a previously
+validated generation. Automatic fallback is limited to a current generation's
+local startup failure; an extractor or network failure does not trigger a
+speculative version change. A background worker checks policy and generation
+state before activation so it cannot overwrite a newer manual decision.
+
+Qualified generations are retained. There is no automatic garbage collector
+that could remove an environment still used by another process. Unpublished,
+unfinished candidates from a failed installation can be removed safely.
+
+The system provider resolves an externally installed yt-dlp executable. YTP
+does not update or replace that installation. FFmpeg remains an external tool
+for both providers; an explicit configured bundle takes precedence over PATH.
+
+Managed engine installation ignores ambient uv project and resolver settings
+while retaining network proxy and certificate environment settings. It uses
+official PyPI as the package index. The supported options are documented by
+[uv](https://docs.astral.sh/uv/reference/cli/) and the dependency requirements by
+[yt-dlp](https://github.com/yt-dlp/yt-dlp#dependencies).
+
+## Acquisitions and evidence
+
+The database separates these objects:
+
+- **Media:** the extractor and media identity, with observed metadata. Generic
+  extractor identities also include a URL digest because a filename-derived ID
+  can recur on different URLs.
+- **Occurrences:** where and at which position an item appeared in a scan.
+- **Acquisitions:** the requested recipe or persisted option variant for an item.
+- **Artifacts:** output paths, required roles, acquired sizes, and verification
+  evidence.
+- **Attempts and runs:** what was started, what finished, and what remains
+  eligible for later work.
+
+The output stem is recorded before acquisition and retained across retries.
+Titles changing upstream do not rename existing acquisitions. Different recipe
+options create distinct archive variants instead of allowing one media ID to
+hide a missing audio or container variant.
+
+Success requires the expected structured completion evidence, a successful
+process outcome, and the required nonempty local artifacts. Metadata-only work
+has its own outcome; a thumbnail or information JSON file is not proof that
+media was acquired. Upstream text errors are classified provisionally for
+retry and stopping decisions, not used as proof that an item is permanently
+unavailable.
+
+A successful discovery describes an enumeration of specified surfaces at that
+time and access context. It does not prove that every remote item was visible.
+Missing entries are retained locally. YTP does not infer remote deletion from
+absence in a later scan.
+
+Live, upcoming, and still-processing media are deferred. Bot challenges, rate
+limits, and disk failures stop further related work. Repeated transient failures
+also stop a run at the configured threshold. The application does not switch
+accounts, rotate proxies, or acquire new credentials automatically.
+
+## Storage and recovery
+
+Each archive has an explicit `.ytp/archive.json` identity marker and a SQLite
+database. Mutating workflows hold an OS advisory lock. Connections use foreign
+keys and full synchronous writes; state files are checked for unsafe symlink
+substitution. The lock coordinates YTP processes, not arbitrary external writers.
+
+The database, downloaded files, and JSON manifests are not one filesystem
+transaction. Recovery therefore works from recorded intent and observed files.
+Interrupted acquisitions return to pending work on a later mutating operation.
+Read-only status does not perform recovery.
+
+Repair is explicit. Before replacing a known damaged artifact, YTP records a
+repair journal and moves the existing artifact into quarantine. Recovery checks
+the journal's archive, acquisition, and paths before resuming interrupted moves.
+It refuses to overwrite conflicting originals or quarantine files.
+
+Audit distinguishes current file presence and size, checksum evidence, and
+ffprobe evidence. A successful weaker check cannot erase a known failure from
+another check. A newly calculated checksum is a local baseline, not independent
+proof of the original download. ffprobe checks readable media structure, not
+every decoded frame.
+
+Adoption indexes existing information sidecars and media without reorganizing
+the user's files. A legacy yt-dlp download ledger is preserved as historical
+evidence; its entries alone do not mark local acquisitions complete. Database
+loss is reported explicitly. YTP does not silently reconstruct exclusions,
+attempt history, or verification state from filenames.
+
+## Configuration and private data
+
+TOML settings reject unknown keys, unsupported schemas, invalid types, and
+invalid paths. Relative configured paths are resolved against the configuration
+file, not whichever directory a command happens to run from.
+
+Authentication profiles hold browser specifications or paths to exported cookie
+files. Archive manifests can hold a profile name; cookie contents do not belong
+in archive state. Explicit plugin directories are opt-in executable code.
+Python's isolated mode and disabled ambient plugin discovery reduce unintended
+imports; they do not sandbox deliberately enabled plugins.
+
+Optional receipts keep a bounded, redacted operational summary. Raw process
+output and complete argument vectors are not persisted by default.
+`--no-history` disables these receipts. Archives and downloaded sidecars remain
+user data and can contain source metadata or URLs; diagnostic redaction does not
+make the archive itself suitable for public sharing.
+
+See [verification](verification.md) for the evidence that supports these
+behaviors and the remaining qualification boundaries.

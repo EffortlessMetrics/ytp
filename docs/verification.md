@@ -1,0 +1,104 @@
+# Verification
+
+YTP `0.1.0a1` is an alpha implementation. Its tests cover local behavior,
+failure recovery, and actual yt-dlp integration against controlled media.
+Successful local tests do not establish that a particular remote service,
+account, browser profile, or filesystem will behave identically.
+
+## Reproduce the local checks
+
+From the repository root, with [uv installed](https://docs.astral.sh/uv/getting-started/installation/):
+
+```bash
+uv sync --locked
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked ty check src
+uv run --locked pytest
+uv build
+```
+
+The project selects Python 3.15. uv can provision that interpreter. The lockfile
+defines the development environment; it is separate from the runtime engine's
+independently managed dependencies.
+
+Ruff checks style and common correctness issues. ty checks application types.
+pytest exercises behavior, including adversarial state transitions. Building
+checks the package metadata and source/wheel construction through
+[uv's build backend](https://docs.astral.sh/uv/concepts/build-backend/).
+
+## What the tests exercise
+
+| Area | Evidence exercised |
+| --- | --- |
+| Source intent | Video/playlist ambiguity, channel sections, normalization, and invalid inputs. |
+| Managed engine | Activation after validation, failure preserving the current engine, immutable running commands, pins, rollback, offline behavior, and updater races. |
+| Subprocess boundary | Argument vectors, structured events, bounded output, interruption, return status, and artifact checks. |
+| Actual yt-dlp | Local HTTP media fixtures, acquisition and sidecars, recipes, metadata-only behavior, repeat runs, and end-to-end archive work. |
+| Durable state | Duplicate occurrences, separate acquisition variants, exclusions, interrupted attempts, adoption, repair journals, and path containment. |
+| Verification | Changed-size evidence, checksum baselines and mismatches, independent probe findings, and weaker checks preserving known failures. |
+| CLI and configuration | Typed TOML errors, explicit-path behavior, nested command flags, read-only commands, JSON/progress separation, authentication references, and dependency diagnostics. |
+
+Fixtures are synthetic. Tests do not need a personal YouTube account or private
+archive. Network access is needed to provision the development environment;
+controlled local HTTP servers are used for downloader integration rather than
+depending on an unrelated public video remaining available.
+
+Some tests use simulated installers or process outputs to reach failure points
+deterministically. Those establish the wrapper's behavior at those boundaries.
+The actual managed installation and real yt-dlp checks provide separate evidence
+that the integration can execute successfully.
+
+## Observed managed-engine smoke check
+
+A Linux smoke check on December 7, 2026 installed and exercised:
+
+| Component | Observed version |
+| --- | --- |
+| Python | 3.15.2 |
+| yt-dlp | 2026.12.06 |
+| yt-dlp-ejs | 0.9.0 |
+| Deno | 2.9.8 |
+
+The interpreter was installed beneath YTP's engine home. The candidate passed
+local startup and required-option checks before activation. Offline resolution
+then executed that installed engine. An online update check found the same
+yt-dlp release and retained the existing generation instead of building a
+duplicate environment.
+
+This is an observation of a specific dependency set, not a declaration that
+these versions are permanently current. The managed updater is designed to
+track later yt-dlp releases independently of YTP application releases.
+
+The integration follows the upstream interfaces documented by
+[yt-dlp](https://github.com/yt-dlp/yt-dlp#readme),
+[its EJS guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS), and
+[the official Deno Python package](https://github.com/denoland/deno_pypi).
+
+## Qualification boundaries
+
+Check the repository's current CI results for the exact candidate being reviewed.
+Windows and macOS support should be assessed from their own jobs; a Linux pass
+does not substitute for native execution. Platform jobs also do not establish
+that every browser-cookie backend, removable drive, network share, or console
+host has been exercised.
+
+Live YouTube discovery and acquisition, account-specific access, browser-cookie
+extraction, and native Windows interruption and filesystem behavior require
+their own qualification. Record those as pending unless the exact workflow has
+been run and its result retained. Do not turn a successful metadata request into
+a claim that a full channel archive was acquired or independently verified.
+
+Before publishing a package release:
+
+1. Run the applicable checks on the intended release candidate, and inspect
+   current CI results for supported platforms.
+2. Build distributions and smoke-test the installed wheel's `ytp` entry point
+   outside the source tree.
+3. Confirm the package name and publishing ownership. `effortless-ytp` is the
+   distribution name in this source tree; this does not reserve it on PyPI.
+4. Keep the README's implemented behavior and qualification claims consistent
+   with the candidate and its evidence.
+
+There is no automatic PyPI publication step. A source contribution, successful
+CI run, or GitHub release does not by itself publish a package to PyPI.
