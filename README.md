@@ -23,9 +23,10 @@ installs a separate managed engine, including Deno and yt-dlp's JavaScript
 support package. `ytp engine install` prepares it ahead of time. FFmpeg remains
 an external dependency; doctor reports executable paths, versions, and problems.
 
-The executable is **`ytp`**; the Python distribution is `effortless-ytp`. These
-instructions install from a GitHub source archive, and do not imply a PyPI
-release. If needed, run `uv tool update-shell` and reopen the terminal. If an old
+The executable is **`ytp`**. Source builds currently use the temporary Python
+distribution name `effortless-ytp`; the PyPI release name is not finalized. These
+instructions install from a GitHub source archive. If needed, run
+`uv tool update-shell` and reopen the terminal. If an old
 Rust `ytp` is still on PATH, check which executable your shell resolves and remove
 the older install through its original installer.
 
@@ -33,23 +34,29 @@ the older install through its original installer.
 
 ```sh
 # One video, saved in the current directory.
-ytp "https://www.youtube.com/watch?v=VIDEO_ID"
+ytp youtu.be/VIDEO_ID
 
 # An explicit audio conversion.
-ytp "https://www.youtube.com/watch?v=VIDEO_ID" --recipe mp3
+ytp youtu.be/VIDEO_ID --recipe mp3
 
 # Start or continue a channel archive in the current directory.
-ytp "https://www.youtube.com/@CHANNEL"
+ytp youtube.com/@CHANNEL
 
 # Inside that archive, the saved source and settings are enough.
 ytp
 ytp status
 ```
 
-Replace the example identifiers with real URLs. Quote URLs in your shell,
-especially those containing `&`. YTP recognizes the source: a video is a one-off
-download; a channel, section, or playlist creates or continues a persistent
-archive. A channel includes videos, Shorts, and streams. `ytp @CHANNEL` also works.
+Replace the example identifiers with your channel or video. YouTube links work
+with or without `https://`. Simple channel URLs and query-free short links do
+not need quotes. Quote query-string URLs and paths containing spaces; the shell
+interprets characters such as `?` and `&` before YTP receives them. For a handle
+alone, use `ytp "@CHANNEL"` in PowerShell, where a leading `@` means splatting.
+Bash and zsh also accept `ytp @CHANNEL`. See [shell arguments](docs/cli.md).
+
+YTP recognizes the source: a video is a one-off download; a channel, section, or
+playlist creates or continues a persistent archive. A channel includes videos,
+Shorts, and streams.
 
 Repeat the same command to discover new items, resume unfinished work, and retry
 failed acquisitions. Completed archive acquisitions are reused. There is no
@@ -81,10 +88,10 @@ remain observations of one item, while acquisition deduplication uses the actual
 media identity.
 
 ```sh
-ytp inspect "https://www.youtube.com/@CHANNEL" --json
-ytp "https://www.youtube.com/@CHANNEL/streams" --to "./streams"
+ytp inspect youtube.com/@CHANNEL --json
+ytp youtube.com/@CHANNEL/streams --to ./streams
 ytp "https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID" --as playlist
-ytp "https://www.youtube.com/@CHANNEL" --plan
+ytp youtube.com/@CHANNEL --plan
 ```
 
 `--plan` may contact the source and bootstrap a missing engine. It does not
@@ -127,22 +134,23 @@ ytp engine rollback
 
 Rollback also pins the restored version. Explicit `engine update` refreshes the
 dependency stack; automatic checks avoid reinstalling the same yt-dlp release.
-YTP itself is upgraded separately with `uv tool upgrade effortless-ytp --reinstall`.
+For current source installations, upgrade YTP itself with
+`uv tool upgrade effortless-ytp --reinstall`; this names the temporary installed
+distribution, not the command.
 
 ## Existing files and authentication
 
 ```sh
 # Index media beside yt-dlp .info.json files without moving it.
-ytp adopt "./existing-files" --source "https://www.youtube.com/@CHANNEL"
+ytp adopt ./existing-files --source youtube.com/@CHANNEL
 
 # Preserve a legacy ledger as historical evidence.
-ytp adopt "./existing-files" --source "https://www.youtube.com/@CHANNEL" \
-  --ledger "./existing-files/downloaded.txt"
+ytp adopt ./existing-files --source youtube.com/@CHANNEL --ledger ./existing-files/downloaded.txt
 
 # Store a reference to a browser or an exported Netscape cookies file.
 ytp auth set personal --browser firefox
-ytp auth set exported --cookies "/private/path/cookies.txt"
-ytp "https://www.youtube.com/@CHANNEL" --auth personal --to "./channel-archive"
+ytp auth set exported --cookies /private/path/cookies.txt
+ytp youtube.com/@CHANNEL --auth personal --to ./channel-archive
 ```
 
 A ledger entry or sidecar alone is not proof of acquired media. An archive stores
@@ -155,16 +163,16 @@ accounts or retry bot challenges with another identity on its own.
 ytp audit --hash --probe --record
 ytp --repair
 ytp --no-retry
-ytp exclude "youtube:VIDEO_ID" --path "./channel-archive"
-ytp restore "youtube:VIDEO_ID" --path "./channel-archive"
+ytp exclude youtube:VIDEO_ID --path ./channel-archive
+ytp restore youtube:VIDEO_ID --path ./channel-archive
 ytp sync --all
 
 # Managed jobs allow selected format, subtitle, and rate options.
-ytp "URL" -- --format "bv*[height<=1080]+ba/b"
+ytp youtu.be/VIDEO_ID -- --format "bv*[height<=1080]+ba/b"
 
 # Use the upstream escape hatch for unrestricted yt-dlp behavior.
-ytp run -- --list-formats "URL"
-ytp run --native-config "/path/to/yt-dlp.conf" -- "URL"
+ytp run -- --list-formats https://youtu.be/VIDEO_ID
+ytp run --native-config /path/to/yt-dlp.conf -- https://youtu.be/VIDEO_ID
 ```
 
 Repair preserves recorded existing files in quarantine before reacquiring them.
@@ -182,6 +190,7 @@ not update YTP archive state.
 ## Documentation and development
 
 - [Configuration and authentication](docs/configuration.md)
+- [Shell arguments and source shortcuts](docs/cli.md)
 - [Archive state and recovery](docs/archives.md)
 - [Architecture](docs/architecture.md)
 - [Verification and release requirements](docs/verification.md)

@@ -98,8 +98,11 @@ Before publishing a package release:
    current CI results for supported platforms.
 2. Build distributions and smoke-test the installed wheel's `ytp` entry point
    outside the source tree.
-3. Confirm the package name and publishing ownership. `effortless-ytp` is the
-   distribution name in this source tree; this does not reserve it on PyPI.
+3. Select the release distribution name and confirm publishing ownership.
+   `effortless-ytp` is a temporary development name in this source tree, not a
+   finalized PyPI release name. The installed command is `ytp` independently of
+   that choice. A missing project page does not establish that a name is
+   registerable; see [PyPI's naming guidance](https://docs.pypi.org/project-management/choosing-a-name/).
 4. Keep the README's implemented behavior and qualification claims consistent
    with the candidate and its evidence.
 

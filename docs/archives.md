@@ -16,7 +16,9 @@ work without refreshing discovery. They are optional controls.
 ## Choose the source
 
 Replace the example handle and uppercase IDs below with the source you want.
-Quote URLs containing `&` so the shell passes the whole URL to YTP.
+Simple channel URLs and query-free short links can be unquoted. Quote URLs with
+query strings and paths with spaces; see [shell arguments](cli.md) for the
+PowerShell handle shorthand and other shell-specific cases.
 
 | Input | Default scope |
 | --- | --- |
@@ -29,17 +31,16 @@ Quote URLs containing `&` so the shell passes the whole URL to YTP.
 
 ```sh
 # One item, with state for subsequent checks and recovery.
-ytp archive 'https://www.youtube.com/watch?v=VIDEO_ID' --to ./archives/one-video
+ytp archive youtu.be/VIDEO_ID --to ./archives/one-video
 
 # All three channel tabs.
-ytp 'https://www.youtube.com/@examplechannel' --to ./archives/channel
+ytp youtube.com/@examplechannel --to ./archives/channel
 
 # Only the channel's stream recordings.
-ytp 'https://www.youtube.com/@examplechannel/streams' --to ./archives/streams
+ytp youtube.com/@examplechannel/streams --to ./archives/streams
 
 # A playlist, even when the supplied link also names a video.
-ytp 'https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID' \
-  --as playlist --to ./archives/playlist
+ytp "https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID" --as playlist --to ./archives/playlist
 ```
 
 `--as channel` expands a channel-section URL to the whole channel. `--as section`
@@ -60,8 +61,8 @@ Unrelated files and nested YTP archives are left alone. This adoption can satisf
 a baseline recipe; it cannot prove that existing files meet arbitrary custom
 output options. File types and sidecar metadata exclude known audio-only outputs
 from satisfying an original-video request. Initial indexing keeps a pending
-phase until it finishes, so an
-interruption does not make the next run skip the remaining existing files.
+phase until it finishes, so an interruption does not make the next run skip the
+remaining existing files.
 Automatic indexing uses sidecars and media; explicit `adopt`, described below,
 also supports importing historical ledger evidence.
 
@@ -77,8 +78,8 @@ the subsequent acquisitions, so it is useful for a trial run without changing
 the discovery scope:
 
 ```sh
-ytp 'https://www.youtube.com/@examplechannel' --to ./archives/channel --limit 3
-ytp 'https://www.youtube.com/@examplechannel' --to ./archives/channel
+ytp youtube.com/@examplechannel --to ./archives/channel --limit 3
+ytp youtube.com/@examplechannel --to ./archives/channel
 ```
 
 Each enumeration records its timestamp, source, returned occurrences, and whether
@@ -98,7 +99,7 @@ learn that a previously observed live item has finished.
 
 ```sh
 # Network discovery, without creating an archive or downloading media.
-ytp 'https://www.youtube.com/@examplechannel' --plan
+ytp youtube.com/@examplechannel --plan
 
 # Preview an existing archive without modifying its archive state.
 ytp --json sync ./archives/channel --plan
@@ -242,7 +243,7 @@ ytp
 ytp --repair
 
 # The same behavior is available when naming its source or path.
-ytp 'https://www.youtube.com/@examplechannel' --to ./archives/channel --repair
+ytp youtube.com/@examplechannel --to ./archives/channel --repair
 ytp sync ./archives/channel
 ytp exclude 'youtube:VIDEO_ID' --path ./archives/channel
 ytp restore 'youtube:VIDEO_ID' --path ./archives/channel
@@ -275,13 +276,10 @@ rather than moving unrelated data. Quarantine has no automatic deletion policy.
 ## Adopt an existing archive
 
 ```sh
-ytp adopt ./existing-channel \
-  --source 'https://www.youtube.com/@examplechannel'
+ytp adopt ./existing-channel --source youtube.com/@examplechannel
 
 # An explicitly selected legacy ledger can also be imported as evidence.
-ytp adopt ./existing-channel \
-  --source 'https://www.youtube.com/@examplechannel' \
-  --ledger ./existing-channel/downloaded.txt
+ytp adopt ./existing-channel --source youtube.com/@examplechannel --ledger ./existing-channel/downloaded.txt
 ```
 
 Adoption reads information JSON sidecars and looks for matching, nonempty final

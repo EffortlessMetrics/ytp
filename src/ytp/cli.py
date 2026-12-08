@@ -17,6 +17,7 @@ from ytp.config import DEFAULT_CONFIG, config_path, load_settings, save_auth
 from ytp.dependencies import media_tools
 from ytp.runner import run_raw
 from ytp.service import Application
+from ytp.sources import SourceError, normalize_source
 
 RECIPES = ("original", "mkv", "compatible", "audio", "mp3", "metadata")
 KINDS = ("auto", "video", "playlist", "channel", "section")
@@ -67,19 +68,52 @@ def _common(parser: argparse.ArgumentParser, *, child: bool = False) -> None:
     )
 
 
-def _automatic_invocation(arguments: list[str]) -> bool:
-    """Find the first positional token without treating an option's value as a command."""
+def _positionals(arguments: list[str]) -> list[str]:
+    """Find positional tokens for routing; argparse still validates the invocation."""
+    values = []
     value_pending = False
-    for argument in arguments:
+    for index, argument in enumerate(arguments):
         if value_pending:
             value_pending = False
             continue
+        if argument == "--":
+            values.extend(arguments[index + 1 :])
+            break
         if argument.startswith("-"):
             option, equals, _ = argument.partition("=")
             value_pending = option in _VALUE_OPTIONS and not equals
             continue
-        return argument not in COMMANDS
-    return True
+        values.append(argument)
+    return values
+
+
+def _automatic_invocation(arguments: list[str]) -> bool:
+    """Do not treat an option's value as an explicit command."""
+    values = _positionals(arguments)
+    return not values or values[0] not in COMMANDS
+
+
+def _split_passthrough(arguments: list[str]) -> tuple[list[str], tuple[str, ...]]:
+    """Let -- escape a missing source while retaining native-option passthrough."""
+    if "--" not in arguments:
+        return arguments, ()
+    split = arguments.index("--")
+    managed, native = arguments[:split], arguments[split + 1 :]
+    values = _positionals(managed)
+    missing_source = not values or (len(values) == 1 and values[0] in {"get", "archive", "inspect"})
+    if missing_source and native:
+        candidate = native[0]
+        # Long options still mean no-source continuation with native arguments.
+        # In particular, an eleven-character option typo must not become a video.
+        escaped_source = not candidate.startswith("-")
+        if candidate.startswith("-") and not candidate.startswith("--"):
+            try:
+                escaped_source = normalize_source(candidate).kind == "video"
+            except SourceError:
+                pass
+        if escaped_source:
+            return [*managed, "--", candidate], tuple(native[1:])
+    return managed, tuple(native)
 
 
 def _continuation_options(child: argparse.ArgumentParser) -> None:
@@ -327,11 +361,7 @@ def main(argv: list[str] | None = None) -> int:
     if not arguments and not (Path.cwd() / ".ytp/archive.json").is_file():
         parser(automatic=True).print_help()
         return 0
-    passthrough: tuple[str, ...] = ()
-    if "--" in arguments:
-        split = arguments.index("--")
-        passthrough = tuple(arguments[split + 1 :])
-        arguments = arguments[:split]
+    arguments, passthrough = _split_passthrough(arguments)
     cli = parser(automatic=_automatic_invocation(arguments))
     args = cli.parse_args(arguments)
     if passthrough and args.command not in {"auto", "get", "archive", "sync", "retry", "run"}:
