@@ -1,6 +1,6 @@
 # Verification
 
-YTP `0.1.0a2` is an alpha candidate. Its tests cover local behavior,
+YTP `0.1.0a2` is an alpha. Its tests cover local behavior,
 failure recovery, and actual yt-dlp integration against controlled media.
 Successful local tests do not establish that a particular remote service,
 account, browser profile, or filesystem will behave identically.
@@ -75,6 +75,31 @@ The integration follows the upstream interfaces documented by
 [yt-dlp](https://github.com/yt-dlp/yt-dlp#readme),
 [its EJS guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS), and
 [the official Deno Python package](https://github.com/denoland/deno_pypi).
+
+## Observed live qualification, December 9, 2026
+
+A separate Linux qualification used runtime commit
+[`d0f2390`](https://github.com/EffortlessMetrics/ytp/commit/d0f23900652190013e7986860cfdcf958b019a5c58158307abb3831f880105de)
+with a fresh managed engine. Installation and offline doctor passed with Python
+3.15.2, yt-dlp 2026.12.06, EJS 0.9.0, Deno 2.9.9, and FFmpeg/ffprobe 7.1.6.
+
+The public sources were Blender's `YE7VzlLtp-4` video and the one-entry playlist
+`PLt5yu3-wZAlQLfIN0MMgp0wVV6MP3bM4_` used by upstream yt-dlp tests. Video attempts
+were time- and size-bounded; playlist discovery had an explicit entry cap. No
+personal credentials were used.
+
+| Route | Observation |
+| --- | --- |
+| Managed `archive`, default certificate policy | Certificate-chain validation failed. The command returned 2 before creating the destination or archive state. |
+| Raw `run` with `--compat-options no-certifi` | System trust passed TLS verification; video metadata extraction and Deno challenge execution ran. Media delivery returned HTTP 403, including a corrected request for advertised 144p video and AAC audio. Only an information sidecar remained. |
+| Raw bounded playlist discovery with the same explicit trust option | Returned 0 with the one expected item, `aqz-KE-bpKQ`, and no stderr. |
+
+The explicit system-trust option retained certificate and hostname verification.
+It is an upstream raw-mode setting, not a managed-archive default. The underlying
+cause of the media-delivery 403 was not established. These observations qualify
+engine health and the stated raw metadata paths; they do not establish acquired
+media, successful default managed archiving, channel completeness, or browser-cookie
+access. An information sidecar alone remains insufficient evidence of acquisition.
 
 ## Qualification boundaries
 
