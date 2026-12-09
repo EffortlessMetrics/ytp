@@ -15,7 +15,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and
 this alpha is:
 
 ```sh
-uv tool install --python 3.15 ytp==0.1.0a2
+uv tool install --python 3.15 ytpx==0.1.0a2
 ytp doctor
 ```
 
@@ -31,13 +31,20 @@ installs a separate managed engine, including Deno and yt-dlp's JavaScript
 support package. `ytp engine install` prepares it ahead of time. FFmpeg remains
 an external dependency; doctor reports executable paths, versions, and problems.
 
-The executable and Python distribution are **`ytp`**. If an earlier source
-installation is registered as `effortless-ytp`, remove that tool with
-`uv tool uninstall effortless-ytp` before repeating the install command. Existing
-archives and managed engines live separately from the tool installation. If needed, run
-`uv tool update-shell` and reopen the terminal. If an old
-Rust `ytp` is still on PATH, check which executable your shell resolves and remove
-the older install through its original installer.
+The Python distribution is **`ytpx`**. The installed command and Python module
+are **`ytp`**.
+
+Earlier source installations of this project may be registered with uv as `ytp`
+or `effortless-ytp`. Check `uv tool list` and remove the old registration with
+`uv tool uninstall ytp` or `uv tool uninstall effortless-ytp`, as appropriate,
+before installing `ytpx`. These installations provide the same `ytp` command,
+so the old executable can prevent the new installation. Archives and managed
+engines live separately from the tool installation.
+
+If needed, run `uv tool update-shell` and reopen the terminal. An older Rust
+`ytp` can also appear earlier on PATH. Check which executable your shell resolves
+with `Get-Command ytp` in PowerShell or `command -v ytp` in a POSIX shell, then
+remove the older installation through its original installer.
 
 ## Start here
 
@@ -154,8 +161,11 @@ ytp engine rollback
 
 Rollback also pins the restored version. Explicit `engine update` refreshes the
 dependency stack; automatic checks avoid reinstalling the same yt-dlp release.
-For current source installations, upgrade YTP itself with
-`uv tool upgrade ytp --reinstall`.
+Upgrade YTP itself by its distribution name, `ytpx`. Package upgrades with
+`uv tool upgrade ytpx` respect the version constraint used at installation.
+The example above pins `0.1.0a2`; to select another release, repeat
+`uv tool install --python 3.15 ytpx==VERSION` with the desired version.
+Refresh source installations with `uv tool upgrade ytpx --reinstall`.
 
 `engine status` reports saved configuration and generations. `doctor` also
 checks the selected engine locally, without installing, updating, or falling

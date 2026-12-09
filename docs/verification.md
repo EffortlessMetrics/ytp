@@ -127,10 +127,10 @@ Before publishing a package release:
    current CI results for supported platforms.
 2. Build distributions and smoke-test the installed wheel's `ytp` entry point
    outside the source tree.
-3. Confirm publishing ownership for the candidate distribution name `ytp`.
-   `ytpx` is the fallback if actual registration rejects it; the command remains
-   `ytp`. A missing project page does not establish that a name is registerable;
-   see [PyPI's naming guidance](https://docs.pypi.org/project-management/choosing-a-name/).
+3. Confirm the pending publisher for distribution `ytpx` matches the repository,
+   workflow, and environment in [the release procedure](releases.md). The command
+   remains `ytp`. Pending-publisher setup is not proof of publication or ownership;
+   inspect the first successful upload before making those claims.
 4. Keep the README's implemented behavior and qualification claims consistent
    with the candidate and its evidence.
 

@@ -426,7 +426,7 @@ wheels = [
 ]
 
 [[package]]
-name = "ytp"
+name = "ytpx"
 version = "0.1.0a2"
 source = { editable = "." }
 dependencies = [

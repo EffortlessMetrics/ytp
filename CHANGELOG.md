@@ -19,9 +19,10 @@
   ledger before creating state or changing an authentication reference.
 - Make doctor probe the selected engine locally without installing, updating,
   activating a fallback, or migrating state.
-- Use the `ytp` distribution name and command, run native platform checks on
-  pull requests, and add an explicit workflow for publishing reviewed version
-  tags through a trusted publisher.
+- Select the `ytpx` distribution after PyPI rejected `ytp` during publisher
+  setup. Keep the `ytp` command and module, run native platform checks on pull
+  requests, and add an explicit workflow for publishing reviewed version tags
+  through a trusted publisher.
 
 - Lead with unquoted channel URLs and query-free short video links. Document
   shell-specific quoting, PowerShell handle syntax, and paths with spaces, and

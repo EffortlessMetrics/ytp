@@ -1,9 +1,12 @@
 # Publishing the alpha
 
-This procedure covers `0.1.0a2`. The project, Python module, and installed command
-are YTP / `ytp`. The candidate distribution name is `ytp`; `ytpx` is the fallback
-only if actual PyPI registration rejects `ytp`. A missing public project page
-does not establish ownership or availability.
+This procedure covers `ytpx==0.1.0a2`. The project, Python module, and installed
+command are YTP / `ytp`; the Python distribution is `ytpx`.
+
+On December 9, 2026, PyPI rejected pending-publisher setup for `ytp` with
+"This project already exists." The approved fallback `ytpx` was accepted as a
+pending publisher. That configuration does not establish publication or name
+ownership; the first successful upload creates the project.
 
 Source installation remains usable while publication is pending. No merge,
 tag push, or GitHub release publishes automatically.
@@ -15,7 +18,7 @@ trusted publisher with these exact values:
 
 | Field | Value |
 | --- | --- |
-| PyPI project | `ytp` |
+| PyPI project | `ytpx` |
 | Repository owner | `EffortlessMetrics` |
 | Repository | `ytp` |
 | Workflow | `publish.yml` |
@@ -28,9 +31,8 @@ Pending-publisher configuration does not reserve the name;
 the first successful upload creates the project. See the official
 [PyPI project-creation guide](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/).
 
-If PyPI refuses `ytp`, retain the command and module names, change only the
-distribution metadata and install/upgrade documentation to `ytpx`, regenerate
-`uv.lock`, and rerun verification before configuring the fallback publisher.
+The source metadata, lockfile, and install/upgrade instructions must use `ytpx`.
+The module, console entry point, archive paths, and repository remain `ytp`.
 Do not silently switch the package name inside a publishing job.
 
 ## Candidate checks and publication
