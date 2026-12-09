@@ -23,7 +23,7 @@ application; its internal classes are not a stable public Python API.
 | [`service.py`](../src/ytp/service.py) | Discovery, acquisition planning, archive synchronization, retries, receipts, and stopping after shared failures. |
 | [`archive.py`](../src/ytp/archive.py) | Archive identity, SQLite state, artifact evidence, adoption, audit, exclusions, and recoverable repair. |
 | [`dependencies.py`](../src/ytp/dependencies.py) | Local FFmpeg and ffprobe resolution and bounded version checks. |
-| [`common.py`](../src/ytp/common.py) | Advisory locks, atomic JSON replacement, path containment, and diagnostic redaction. |
+| [`common.py`](../src/ytp/common.py) | Advisory locks, atomic JSON replacement and exclusive publication, path containment, and diagnostic redaction. |
 
 The application uses Python 3.15 or newer. uv installs dependencies and builds
 the package through `uv_build`; Ruff and ty check the code. yt-dlp runs in a
@@ -256,9 +256,12 @@ oversized, or conflicting-identity events are not persisted as new sidecars.
 
 The no-overwrite policy preserves existing sidecars and attachments. It does
 not retroactively sanitize earlier files. Destination locks coordinate YTP
-writers; independent tools writing to the same directory do not honor those
-locks. Raw `run` retains the upstream persistence behavior selected by its
-native arguments.
+writers. New sidecars also use atomic publication without replacement, so a
+competing file created by another program is preserved. A publication collision
+or unsupported filesystem produces a disk failure and retains acquired media;
+there is no fallback to an overwriting or partially written destination.
+Raw `run` retains the upstream persistence behavior selected by its native
+arguments.
 
 Optional receipts keep a bounded, redacted operational summary. Raw process
 output and complete argument vectors are not persisted by default.

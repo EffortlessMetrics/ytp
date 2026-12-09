@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -129,8 +132,58 @@ class FileLock:
                 self._file = None
 
 
-def atomic_json(path: Path, data: object) -> None:
-    """Replace a JSON file using a flushed temporary file in the same directory."""
+def _native_rename_noreplace(source: Path, target: Path) -> bool:
+    """Try the platform's exclusive rename; False means it is unsupported."""
+    if sys.platform not in {"linux", "darwin"}:
+        return False
+    library = ctypes.CDLL(None, use_errno=True)
+    symbol = "renameat2" if sys.platform == "linux" else "renamex_np"
+    try:
+        rename = getattr(library, symbol)
+    except AttributeError:
+        return False
+    rename.restype = ctypes.c_int
+    if sys.platform == "linux":
+        rename.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        # Linux AT_FDCWD and RENAME_NOREPLACE. Do not use architecture-specific
+        # syscall numbers when an older libc does not expose this function.
+        result = rename(-100, os.fsencode(source), -100, os.fsencode(target), 1)
+        unsupported = {errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP}
+    else:
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        result = rename(os.fsencode(source), os.fsencode(target), 4)  # Darwin RENAME_EXCL
+        unsupported = {errno.ENOSYS, errno.ENOTSUP}
+    if result == 0:
+        return True
+    code = ctypes.get_errno()
+    if code in unsupported:
+        return False
+    raise OSError(code, os.strerror(code), str(target))
+
+
+def _publish_noreplace(source: Path, target: Path) -> None:
+    """Publish complete staged bytes without replacing any existing entry."""
+    if os.name == "nt":
+        os.rename(source, target)  # Windows rename refuses an existing target.
+    elif not _native_rename_noreplace(source, target):
+        # The link is the atomic publication. Unsupported filesystems fail
+        # closed; a check followed by replace would restore the overwrite race.
+        os.link(source, target)
+        source.unlink()
+
+
+def atomic_json(path: Path, data: object, *, overwrite: bool = True) -> None:
+    """Publish JSON using a flushed temporary file in the same directory.
+
+    State updates replace by default. With overwrite=False, an existing target
+    raises FileExistsError, including one created during serialization.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -140,7 +193,10 @@ def atomic_json(path: Path, data: object) -> None:
             file.write("\n")
             file.flush()
             os.fsync(file.fileno())
-        os.replace(name, path)
+        if overwrite:
+            os.replace(name, path)
+        else:
+            _publish_noreplace(Path(name), path)
         if os.name != "nt":
             directory = os.open(path.parent, os.O_RDONLY)
             try:

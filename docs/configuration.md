@@ -156,6 +156,11 @@ sidecars. They disable upstream information-JSON writing and attachment, even
 with `--embed-metadata`; ordinary title/artist/chapter embedding remains available.
 Malformed or oversized structured events are not copied into logs.
 
+New sidecars are published atomically without replacing another file, including
+a file created by a different program while YTP prepares its write. If the
+filesystem cannot support safe publication, the job reports a disk failure and
+retains acquired media instead of overwriting a competing file.
+
 Existing sidecars and media attachments are not rewritten. A file acquired by an
 earlier version or raw `run` can therefore still contain cookies. This change does
 not sanitize arbitrary source text, signed URLs, or an existing archive, and raw

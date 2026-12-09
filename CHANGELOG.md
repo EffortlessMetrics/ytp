@@ -6,6 +6,9 @@
   managed information sidecars. Disable upstream information-JSON persistence
   and attachment, including with `--embed-metadata`, so failed or interrupted
   jobs cannot leave an unsanitized new sidecar. Preserve existing files.
+- Publish new sidecars without replacement, including when another program
+  creates the destination during the write. Preserve competing files and report
+  a disk failure if the filesystem cannot provide safe publication.
 - Anchor explicit browser profile paths consistently for discovery and
   acquisition. Resolve TOML references against the config directory and save
   absolute paths with `auth set`; preserve profile names, keyrings, and containers.
@@ -19,7 +22,9 @@
   certificate and hostname verification.
 - Classify certificate verification failures as `tls`, preserve their cause and
   trust guidance, and stop repeated channel probes and acquisitions after that
-  shared failure. Doctor reports the selected trust policy without a network probe.
+  shared failure. Preserve the certificate cause and guidance when later output
+  exceeds the displayed diagnostic limit. Doctor reports the selected trust
+  policy without a network probe.
 
 ## 0.1.0a2 (alpha)
 

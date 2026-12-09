@@ -573,8 +573,9 @@ class Runner:
                         "scope": url,
                         "category": category,
                         "message": certificate_diagnostic(
-                            process.stderr[-4000:] or "Invalid discovery output",
+                            process.stderr or "Invalid discovery output",
                             system_certs=self.system_certs,
+                            display_limit=4000,
                         ),
                         "returncode": process.returncode,
                     }
@@ -953,7 +954,9 @@ class Runner:
             elif process.timed_out:
                 message = "The item exceeded its execution timeout; partial files are retained."
             if category == "tls":
-                message = certificate_diagnostic(message, system_certs=self.system_certs)
+                message = certificate_diagnostic(
+                    diagnostic, system_certs=self.system_certs, display_limit=4000
+                )
         item = (
             item_from_info(events["info"][0], source_url=normalized.url) if events["info"] else {}
         )

@@ -81,8 +81,8 @@ def sidecar_path(event: dict) -> str | None:
 def write_sidecar(root: Path, event: dict) -> str | None:
     """Write sanitized metadata after the engine exits, under its destination lock.
 
-    Existing sidecars belong to their owner and are not rewritten. The lock
-    excludes other YTP writers; independent tools do not participate in it.
+    Existing sidecars belong to their owner and are not rewritten. Publication
+    also refuses a competing file created after the initial existence check.
     """
     value = sidecar_path(event)
     if value is None:
@@ -102,5 +102,5 @@ def write_sidecar(root: Path, event: dict) -> str | None:
             if key not in _TRANSIENT_FIELDS and value is not None
         }
         metadata.setdefault("_type", "video")
-        atomic_json(path, metadata)
+        atomic_json(path, metadata, overwrite=False)
     return str(path)

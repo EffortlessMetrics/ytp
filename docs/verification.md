@@ -36,7 +36,7 @@ checks the package metadata and source/wheel construction through
 | Managed engine | Activation after validation, immutable running commands, atomic policy/pointer changes, process death at the commit boundary, legacy migration, revision-aware fallback/update races, and nonmutating health checks. |
 | Subprocess boundary | Argument vectors, structured events, bounded output, interruption, return status, artifact checks, POSIX caller SIGTERM/SIGKILL with inherited lock leases, descendant-held pipes after leader exit, and installer/probe timeout cleanup; native Windows Job Object tests exercise descendant cleanup and failed assignment. |
 | Actual yt-dlp | Local HTTP media fixtures, acquisition and sidecars, recipes, metadata-only behavior, repeat runs, and end-to-end archive work. |
-| Authentication and private metadata | Disposable Firefox profiles with distinct containers, stable relative profile paths, exported-cookie write-back, recursive cookie/header removal, metadata-only and MKV jobs, and interruption before sidecar persistence. |
+| Authentication and private metadata | Disposable Firefox profiles with distinct containers, stable relative profile paths, exported-cookie write-back, recursive cookie/header removal, metadata-only and MKV jobs, interruption before sidecar persistence, and competing files during final publication. |
 | Certificate trust | Explicit trust selection through discovery, acquisition, raw execution, installers, and background workers; local HTTPS acquisition with a trusted test CA; rejection of untrusted roots and wrong hostnames. |
 | Durable state | Duplicate occurrences, separate acquisition variants, user and size-policy exclusions, ambiguous collection rejection, interrupted attempts, alias-aware adoption, explicit-ledger validation before mutation, nested archive ownership, repair journals, changed symlink boundaries, and structured database errors. |
 | Verification | Changed-size evidence, checksum baselines and mismatches, independent probe findings, and weaker checks preserving known failures. |
@@ -142,7 +142,9 @@ cookies verify that the new sidecars and media contain neither request nor
 response cookie values. MKV metadata embedding does not attach information JSON.
 An interrupted acquisition leaves no unsanitized new metadata. Existing sidecars
 remain byte-identical; the fix is prospective and does not sanitize old files or
-raw `run` output.
+raw `run` output. A competing file created during final sidecar publication is
+preserved. Unsupported safe-publication operations fail closed with acquired
+media retained.
 
 System trust follows the selected runtime's implementation of Python/OpenSSL
 default certificate paths; these observations do not prove automatic import of

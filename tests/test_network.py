@@ -190,6 +190,62 @@ def test_http_403_does_not_claim_a_certificate_or_authentication_cause() -> None
     assert certificate_diagnostic(error, system_certs=False) == error
 
 
+@pytest.mark.parametrize("operation", ["discover", "download"])
+@pytest.mark.parametrize("layout", ["separate-lines", "same-line-prefix"])
+@pytest.mark.parametrize("system_certs", [False, True])
+def test_tls_diagnostic_retains_cause_after_long_noise(
+    tmp_path: Path, operation: str, layout: str, system_certs: bool
+) -> None:
+    cause = (
+        "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: synthetic test CA is untrusted"
+    )
+    secret = "synthetic-diagnostic-cookie"
+    prefix = "P" * 6000
+    separator = "\n" if layout == "separate-lines" else " "
+    stderr = (
+        f"{prefix}{separator}{cause}{separator}"
+        + "N" * 6000
+        + f"\nCookie: {secret}\nretained diagnostic tail"
+    )
+    script = tmp_path / "engine.py"
+    script.write_text(f"import sys\nsys.stderr.write({stderr!r})\nsys.exit(1)\n")
+    runner = Runner((sys.executable, str(script)), system_certs=system_certs)
+    if operation == "discover":
+        result = runner.discover("https://example.test/fixture.wav")
+        assert result.errors[0]["category"] == "tls"
+        message = result.errors[0]["message"]
+    else:
+        result = runner.download("https://example.test/fixture.wav", tmp_path / "output")
+        assert result["error_category"] == "tls"
+        message = result["error_message"]
+    assert cause in message
+    assert "retained diagnostic tail" in message
+    assert secret not in message
+    assert len(message) <= 4000
+    if system_certs:
+        assert "System certificate trust is selected" in message
+    else:
+        assert "retry with --system-certs" in message
+    assert message.endswith("Certificate and hostname verification remain enabled.")
+
+
+@pytest.mark.parametrize("operation", ["discover", "download"])
+def test_non_tls_diagnostic_noise_keeps_the_existing_tail(tmp_path: Path, operation: str) -> None:
+    stderr = "ordinary engine failure " + "N" * 5000 + " retained diagnostic tail"
+    script = tmp_path / "engine.py"
+    script.write_text(f"import sys\nsys.stderr.write({stderr!r})\nsys.exit(1)\n")
+    runner = Runner((sys.executable, str(script)))
+    if operation == "discover":
+        result = runner.discover("https://example.test/fixture.wav")
+        assert result.errors[0]["category"] == "unknown"
+        message = result.errors[0]["message"]
+    else:
+        result = runner.download("https://example.test/fixture.wav", tmp_path / "output")
+        assert result["error_category"] == "unknown"
+        message = result["error_message"]
+    assert message == stderr[-4000:]
+
+
 def test_channel_certificate_failure_stops_before_probing_more_tabs(tmp_path: Path) -> None:
     script = tmp_path / "engine.py"
     script.write_text(

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from ytp import common
 from ytp.runner import Runner
 
 SOURCE = "https://example.test/fixture.wav"
@@ -237,6 +238,41 @@ def test_existing_sidecar_is_unchanged_and_cannot_be_reembedded_by_managed_flags
     assert "synthetic-new-cookie" not in sidecar.read_text() + json.dumps(result)
 
 
+@pytest.mark.parametrize("recipe", ["original", "metadata"])
+def test_competing_sidecar_at_publication_is_preserved_and_acquisition_fails(
+    tmp_path, monkeypatch, recipe
+):
+    destination = tmp_path / "destination"
+    sidecar = destination / "fixture.info.json"
+    original = b'{"id":"competing-owner","title":"Existing file must survive"}\n'
+    fsync = common.os.fsync
+    attempts = []
+
+    def competing_publication(descriptor):
+        fsync(descriptor)
+        # The other tool wins after YTP's existence check and JSON serialization,
+        # immediately before the actual native or hardlink publication.
+        staged = list(destination.glob(".fixture.info.json.*"))
+        if not attempts and staged:
+            assert len(staged) == 1 and not sidecar.exists()
+            assert json.loads(staged[0].read_text())["id"] == "fixture"
+            sidecar.write_bytes(original)
+            attempts.append(sidecar)
+
+    monkeypatch.setattr(common.os, "fsync", competing_publication)
+    result = scripted_runner(
+        tmp_path, event_program(info_event(), media=recipe == "original")
+    ).download(SOURCE, destination, recipe=recipe)
+    assert attempts == [sidecar]
+    assert sidecar.read_bytes() == original
+    assert result["status"] == "failed", result
+    assert result["error_category"] == "disk"
+    assert "Cannot save sanitized metadata" in result["error_message"]
+    assert not list(destination.glob(".fixture.info.json.*"))
+    if recipe == "original":
+        assert (destination / "fixture.wav").read_bytes() == b"nonempty media fixture"
+
+
 @pytest.mark.parametrize(
     "filename,extension,expected",
     [
@@ -302,7 +338,7 @@ def test_metadata_write_failure_prevents_success_and_preserves_completed_media(
     secret = "synthetic-write-failure-cookie"
     writes = []
 
-    def cannot_save(path, data):
+    def cannot_save(path, data, *, overwrite=True):
         writes.append((path, data))
         raise OSError("No space left on device")
 
