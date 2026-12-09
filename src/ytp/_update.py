@@ -16,6 +16,7 @@ def main() -> int:
     parser.add_argument("--python", default="3.15")
     parser.add_argument("--interval", type=float, default=86400)
     parser.add_argument("--plugin", action="append", default=[])
+    parser.add_argument("--system-certs", action="store_true")
     args = parser.parse_args()
     try:
         EngineManager(
@@ -24,6 +25,7 @@ def main() -> int:
             python=args.python,
             update_interval=args.interval,
             plugins=tuple(args.plugin),
+            system_certs=args.system_certs,
         ).background_update()
     except EngineError, OSError, LockError:
         return 1

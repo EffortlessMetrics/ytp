@@ -25,6 +25,7 @@ from typing import Any
 from packaging.version import InvalidVersion, Version
 
 from .common import FileLock, LockError, YTPError, atomic_json, read_json, redact
+from .network import certificate_diagnostic, is_certificate_error
 from .processes import ProcessError, run_capture
 
 _UNSET = object()
@@ -122,6 +123,7 @@ class EngineManager:
         update_interval: float = 86400,
         python: str = "3.15",
         plugins: tuple[str, ...] = (),
+        system_certs: bool = False,
     ) -> None:
         if provider not in {"managed", "system"}:
             raise EngineError("Engine provider must be 'managed' or 'system'.")
@@ -140,6 +142,7 @@ class EngineManager:
         self.update_interval = update_interval
         self.python = python
         self.plugins = tuple(str(Path(p).expanduser().resolve()) for p in plugins)
+        self.system_certs = system_certs
         self._deadline: float | None = None
         self._candidate_generation: str | None = None
         self._lock = FileLock(self.home / "engine.lock", timeout=5)
@@ -417,6 +420,8 @@ class EngineManager:
                 "UV_NO_PROGRESS": "1",
             }
         )
+        if self.system_certs:
+            env["UV_SYSTEM_CERTS"] = "true"
         return env
 
     def _uv_command(self) -> tuple[str, ...]:
@@ -434,12 +439,19 @@ class EngineManager:
         remaining = _UPDATE_TIMEOUT if self._deadline is None else self._deadline - time.monotonic()
         if remaining <= 0:
             raise EngineError("Engine installation exceeded its time budget.")
-        return _run(
-            (*self._uv_command(), "--no-config", "--no-progress", "--color", "never", *args),
-            timeout=remaining,
-            env=self._installer_env(),
-            cwd=self.home,
-        )
+        try:
+            return _run(
+                (*self._uv_command(), "--no-config", "--no-progress", "--color", "never", *args),
+                timeout=remaining,
+                env=self._installer_env(),
+                cwd=self.home,
+            )
+        except EngineError as error:
+            if isinstance(error, _EngineProcessError) or not is_certificate_error(str(error)):
+                raise
+            raise EngineError(
+                certificate_diagnostic(str(error), system_certs=self.system_certs)
+            ) from error
 
     def _build(self, version: str | None, channel: str) -> str:
         generation = uuid.uuid4().hex
@@ -706,7 +718,9 @@ class EngineManager:
                 raise EngineError("PyPI returned no usable yt-dlp releases.")
             return str(max(versions))
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise EngineError(f"Could not check for yt-dlp updates: {_safe_error(exc)}") from exc
+            # urllib already uses Python's verified default certificate paths.
+            detail = certificate_diagnostic(_safe_error(exc), system_certs=True)
+            raise EngineError(f"Could not check for yt-dlp updates: {detail}") from exc
 
     def background_update(self) -> None:
         """Worker entry point. A lock prevents duplicate network checks/installers."""
@@ -781,6 +795,8 @@ class EngineManager:
         ]
         for plugin in self.plugins:
             command.extend(("--plugin", plugin))
+        if self.system_certs:
+            command.append("--system-certs")
         kwargs: dict[str, Any] = (
             {"start_new_session": True}
             if os.name != "nt"

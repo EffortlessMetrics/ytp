@@ -1,6 +1,6 @@
 # Verification
 
-YTP `0.1.0a2` is an alpha. Its tests cover local behavior,
+YTP `0.1.0a3` is an alpha. Its tests cover local behavior,
 failure recovery, and actual yt-dlp integration against controlled media.
 Successful local tests do not establish that a particular remote service,
 account, browser profile, or filesystem will behave identically.
@@ -36,6 +36,8 @@ checks the package metadata and source/wheel construction through
 | Managed engine | Activation after validation, immutable running commands, atomic policy/pointer changes, process death at the commit boundary, legacy migration, revision-aware fallback/update races, and nonmutating health checks. |
 | Subprocess boundary | Argument vectors, structured events, bounded output, interruption, return status, artifact checks, POSIX caller SIGTERM/SIGKILL with inherited lock leases, descendant-held pipes after leader exit, and installer/probe timeout cleanup; native Windows Job Object tests exercise descendant cleanup and failed assignment. |
 | Actual yt-dlp | Local HTTP media fixtures, acquisition and sidecars, recipes, metadata-only behavior, repeat runs, and end-to-end archive work. |
+| Authentication and private metadata | Disposable Firefox profiles with distinct containers, stable relative profile paths, exported-cookie write-back, recursive cookie/header removal, metadata-only and MKV jobs, interruption before sidecar persistence, and competing files during final publication. |
+| Certificate trust | Explicit trust selection through discovery, acquisition, raw execution, installers, and background workers; local HTTPS acquisition with a trusted test CA; rejection of untrusted roots and wrong hostnames. |
 | Durable state | Duplicate occurrences, separate acquisition variants, user and size-policy exclusions, ambiguous collection rejection, interrupted attempts, alias-aware adoption, explicit-ledger validation before mutation, nested archive ownership, repair journals, changed symlink boundaries, and structured database errors. |
 | Verification | Changed-size evidence, checksum baselines and mismatches, independent probe findings, and weaker checks preserving known failures. |
 | CLI and configuration | Typed TOML errors, explicit-path behavior, nested command flags, read-only commands, JSON/progress separation, authentication references, and dependency diagnostics. |
@@ -95,11 +97,61 @@ personal credentials were used.
 | Raw bounded playlist discovery with the same explicit trust option | Returned 0 with the one expected item, `aqz-KE-bpKQ`, and no stderr. |
 
 The explicit system-trust option retained certificate and hostname verification.
-It is an upstream raw-mode setting, not a managed-archive default. The underlying
-cause of the media-delivery 403 was not established. These observations qualify
-engine health and the stated raw metadata paths; they do not establish acquired
-media, successful default managed archiving, channel completeness, or browser-cookie
-access. An information sidecar alone remains insufficient evidence of acquisition.
+At that commit it was available only through raw upstream arguments. Those
+observations qualified engine health and the stated raw metadata paths; they
+did not establish acquired media, successful default managed archiving, channel
+completeness, or browser-cookie access. An information sidecar alone remains
+insufficient evidence of acquisition.
+
+## Trust and authentication follow-up, December 9, 2026
+
+The subsequent investigation distinguished three separate problems:
+
+- The execution environment's additional CA was present in Python's verified
+  default certificate paths but absent from certifi's selected bundle. The same
+  bounded metadata-endpoint request failed under certifi and returned HTTP 204
+  under default-path trust, with certificate and hostname checks enabled in both.
+- A bounded diagnostic of a previously advertised media URL returned HTTP 403
+  before its advertised expiration. TLS verification succeeded. An
+  environment-specific site-block header and a generic unavailable body identify
+  an execution-environment access denial. Earlier yt-dlp logs lacked headers, so
+  attributing those earlier failures to the same restriction remains an inference.
+  No further requests to the blocked media host were made.
+- Actual yt-dlp against a cookie-gated localhost fixture reproduced two YTP
+  defects: relative browser profile paths changed meaning after the download's
+  working-directory change, and upstream information sidecars contained the
+  synthetic request and response cookie values.
+
+The `0.1.0a3` candidate adds explicit `--system-certs` / `network.system_certs`
+selection. A managed `inspect` of the same public one-entry playlist returned
+0 in 7.08 seconds with complete discovery, the expected `aqz-KE-bpKQ` item,
+no errors, and no stderr. This qualifies that managed metadata route. Actual
+local HTTPS archives also succeed with a selected test CA; untrusted-root and
+wrong-hostname cases still fail before archive creation.
+
+Browser-path regressions use disposable Firefox SQLite profiles with two
+containers. They cover saving a path then changing directories, config-relative
+paths, discovery/acquisition consistency, missing profiles, wrong containers,
+and unchanged source profile files. Exported Netscape cookie files are exercised
+separately, including upstream's documented write-back behavior. No personal
+profiles or credentials were accessed.
+
+New managed sidecars are written by YTP after recursive removal of cookie fields
+and request-header maps. Actual metadata-only and MKV downloads with synthetic
+cookies verify that the new sidecars and media contain neither request nor
+response cookie values. MKV metadata embedding does not attach information JSON.
+An interrupted acquisition leaves no unsanitized new metadata. Existing sidecars
+remain byte-identical; the fix is prospective and does not sanitize old files or
+raw `run` output. A competing file created during final sidecar publication is
+preserved. Unsupported safe-publication operations fail closed with acquired
+media retained.
+
+System trust follows the selected runtime's implementation of Python/OpenSSL
+default certificate paths; these observations do not prove automatic import of
+every native trust store. Successful live YouTube media acquisition, full-channel
+completeness, personal-account access, and Chromium keychain decryption remain
+unqualified. The captured media denial does not establish a PO-token,
+authentication, or extractor defect.
 
 ## Qualification boundaries
 
@@ -127,10 +179,10 @@ Before publishing a package release:
    current CI results for supported platforms.
 2. Build distributions and smoke-test the installed wheel's `ytp` entry point
    outside the source tree.
-3. Confirm the pending publisher for distribution `ytpx` matches the repository,
+3. Confirm the trusted publisher for distribution `ytpx` matches the repository,
    workflow, and environment in [the release procedure](releases.md). The command
-   remains `ytp`. Pending-publisher setup is not proof of publication or ownership;
-   inspect the first successful upload before making those claims.
+   remains `ytp`. Inspect the successful upload of the exact version before
+   describing that version as published.
 4. Keep the README's implemented behavior and qualification claims consistent
    with the candidate and its evidence.
 

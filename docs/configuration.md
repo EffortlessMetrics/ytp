@@ -8,6 +8,9 @@ invalid types are errors.
 ```toml
 schema_version = 1
 
+[network]
+system_certs = false
+
 [engine]
 provider = "managed"
 channel = "stable"
@@ -54,6 +57,45 @@ receipt storage. Ancestor project configuration is not implicitly loaded.
 Managed installation disables ambient uv configuration while retaining relevant
 proxy/certificate environment settings.
 
+## Certificate trust
+
+`network.system_certs = false` keeps each upstream component's default trust
+policy. Managed yt-dlp uses certifi's CA bundle; uv uses its bundled roots unless
+an explicit certificate environment setting overrides them. The Python metadata
+update check already uses its verified default certificate paths.
+
+If a connection uses a CA trusted by your system, select that trust explicitly:
+
+```sh
+ytp --system-certs youtube.com/@CHANNEL
+ytp engine install --system-certs
+```
+
+Set `[network] system_certs = true` to persist that choice. `--system-certs` and
+`--no-system-certs` override it for one invocation. The choice applies to managed
+discovery and acquisition, raw `run`, engine installation, and the detached
+background updater. It does not change archive identity or acquisition variants.
+
+The setting selects yt-dlp's
+[`--compat-options no-certifi`](https://github.com/yt-dlp/yt-dlp#differences-in-default-behavior)
+and uv's [system certificate trust](https://docs.astral.sh/uv/concepts/authentication/certificates/).
+Certificate and hostname verification remain enabled. YTP does not automatically
+change trust policy after a failure. An expired certificate or wrong hostname
+still fails with system trust selected.
+
+The verified default paths honor `SSL_CERT_FILE` and `SSL_CERT_DIR` where supported
+by the selected runtime; uv also accepts those variables. Use absolute paths,
+because managed subprocesses can run from different directories. `REQUESTS_CA_BUNDLE`
+alone does not configure yt-dlp's own TLS context. System-provided engines retain
+their upstream implementation of certificate trust.
+
+Certificate verification failures have category `tls`. They stop further
+channel-section probes and the current acquisition run while retaining the
+underlying error and relevant trust guidance. `doctor` reports the configured
+`network.system_certs` value without making a remote TLS request.
+
+## Engine policy
+
 Engine commands persist explicit pin/channel choices together with the current
 and previous generations in `engine/state.json` (schema 2). These explicit
 choices override TOML defaults; an ordinary install does not freeze those
@@ -90,12 +132,39 @@ A profile has exactly one method. `auth list` shows names/methods. `auth remove`
 removes a local reference; if the same name also has a TOML definition, that
 configured fallback becomes visible again.
 
+Browser specifications use `BROWSER[+KEYRING][:PROFILE][::CONTAINER]`, for example
+`firefox:./profiles/work::Work` or `chrome+gnomekeyring:Profile 1`. An explicit
+profile path in TOML resolves against the configuration file's directory.
+`auth set` resolves profile paths against its current directory before saving
+the reference, so later discovery and downloads use the same profile from any
+working directory. Bare profile names retain yt-dlp's browser-specific lookup.
+An older saved reference containing a relative browser path must be re-saved
+with `auth set` from the intended directory; its original base was not recorded.
+
 `ytp CHANNEL_URL --auth NAME` and `archive --auth NAME` save the profile name in
 the archive. `ytp --auth NAME` or `sync --auth NAME` overrides it for that run.
 Browser extraction occurs through yt-dlp and can be
 repeated by the current per-item execution model. A separately maintained
-exported cookies file can avoid that overhead on large runs. Cookies do not
+exported cookies file can avoid that overhead on large runs. yt-dlp reads and
+rewrites that file with its resulting cookie jar, including cookies returned by
+the source; use a dedicated export when the original must stay unchanged. Cookies do not
 guarantee access through every age, membership, bot, or platform restriction.
+
+Managed jobs receive rich metadata through a private pipe and remove cookie
+fields and request-header maps recursively before writing new `.info.json`
+sidecars. They disable upstream information-JSON writing and attachment, even
+with `--embed-metadata`; ordinary title/artist/chapter embedding remains available.
+Malformed or oversized structured events are not copied into logs.
+
+New sidecars are published atomically without replacing another file, including
+a file created by a different program while YTP prepares its write. If the
+filesystem cannot support safe publication, the job reports a disk failure and
+retains acquired media instead of overwriting a competing file.
+
+Existing sidecars and media attachments are not rewritten. A file acquired by an
+earlier version or raw `run` can therefore still contain cookies. This change does
+not sanitize arbitrary source text, signed URLs, or an existing archive, and raw
+`run` continues to follow the native options you supply.
 
 ## Extra options and variants
 

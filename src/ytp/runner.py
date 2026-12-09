@@ -17,6 +17,9 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from .common import FileLock, YTPError, redact, safe_relative, sanitize_text
+from .config import absolute_browser_spec
+from .metadata import sidecar_path, without_request_secrets, write_sidecar
+from .network import certificate_diagnostic, is_certificate_error, system_certificate_args
 from .processes import ProcessOwner, spawn_owned
 from .sources import SECTIONS, item_from_info, normalize_source
 
@@ -90,7 +93,7 @@ _MAX_TAIL = 64 * 1024
 _INFO_PREFIX = "__YTP_INFO__"
 _FILE_PREFIX = "__YTP_FILE__"
 _DONE_PREFIX = "__YTP_DONE__"
-_INFO_TEMPLATE = "%(.{id,extractor_key,webpage_url,title,live_status,filename,infojson_filename})j"
+_INFO_TEMPLATE = "%()j"
 _FILE_TEMPLATE = "%(.{id,extractor_key,filepath,infojson_filename})j"
 
 
@@ -124,21 +127,30 @@ def validate_extra_args(arguments: Sequence[str], *, auth: bool = False) -> list
 
 
 def _absolute_auth_paths(arguments: Sequence[str]) -> list[str]:
-    """Anchor explicit files before a download child changes working directory."""
+    """Anchor files and browser profile paths before a child changes directory."""
     result = validate_extra_args(arguments, auth=True)
     for index, argument in enumerate(result):
         option, separator, value = argument.partition("=")
-        if option not in {"--cookies", "--netrc-location"}:
+        if option not in {"--cookies", "--netrc-location", "--cookies-from-browser"}:
             continue
+        if not separator:
+            value = result[index + 1]
+        anchored = (
+            absolute_browser_spec(value, Path.cwd())
+            if option == "--cookies-from-browser"
+            else str(Path(value).expanduser().resolve())
+        )
         if separator:
-            result[index] = f"{option}={Path(value).expanduser().resolve()}"
+            result[index] = f"{option}={anchored}"
         else:
-            result[index + 1] = str(Path(result[index + 1]).expanduser().resolve())
+            result[index + 1] = anchored
     return result
 
 
 def classify_error(message: str) -> str:
     """A provisional diagnosis of upstream text, never an irreversible decision."""
+    if is_certificate_error(message):
+        return "tls"
     lower = message.lower().replace("’", "'")
     groups = (
         (
@@ -272,16 +284,19 @@ class Runner:
         version: str = "unknown",
         *,
         ffmpeg_location: str | None = None,
+        system_certs: bool = False,
     ):
         if not command:
             raise RunnerError("An engine command is required.")
         self.command = tuple(str(part) for part in command)
         self.version = version
         self.ffmpeg_location = ffmpeg_location
+        self.system_certs = system_certs
 
     def _base_args(self) -> list[str]:
         args = [
             "--ignore-config",
+            *system_certificate_args(self.system_certs),
             "--no-colors",
             "--encoding",
             "utf-8",
@@ -520,7 +535,7 @@ class Runner:
                 "--no-warnings",
                 "--lazy-playlist",
                 "--no-playlist" if target.kind == "video" else "--yes-playlist",
-                *validate_extra_args(auth_args, auth=True),
+                *_absolute_auth_paths(auth_args),
                 "--",
                 url,
             ]
@@ -557,13 +572,17 @@ class Runner:
                     {
                         "scope": url,
                         "category": category,
-                        "message": process.stderr[-4000:] or "Invalid discovery output",
+                        "message": certificate_diagnostic(
+                            process.stderr or "Invalid discovery output",
+                            system_certs=self.system_certs,
+                            display_limit=4000,
+                        ),
                         "returncode": process.returncode,
                     }
                 )
                 if not missing_tab:
                     result.complete = False
-                if category in {"bot", "rate_limit", "disk"}:
+                if category in {"bot", "rate_limit", "disk", "tls"}:
                     # Further tabs use the same site/access context; probing
                     # them immediately would multiply a known block.
                     break
@@ -677,8 +696,10 @@ class Runner:
                         value = json.loads(line[len(prefix) :])
                         if not isinstance(value, dict):
                             raise ValueError("Not an object")
-                        events[category].append(value)
-                    except ValueError:
+                        # Full metadata is received only through this private
+                        # pipe. Never route it into logs, progress, or receipts.
+                        events[category].append(without_request_secrets(value))
+                    except ValueError, RecursionError:
                         malformed = True
                     return
             if line:
@@ -705,7 +726,7 @@ class Runner:
             template,
             "--windows-filenames",
             "--no-write-playlist-metafiles",
-            "--write-info-json",
+            "--no-write-info-json",
             "--write-description",
             "--write-thumbnail",
             "--write-subs",
@@ -732,6 +753,9 @@ class Runner:
             *RECIPES[recipe],
             *validate_extra_args(extra_args),
             *_absolute_auth_paths(auth_args),
+            # --embed-metadata must not attach an existing credential-bearing
+            # info.json or ask upstream to synthesize an unsanitized one.
+            "--no-embed-info-json",
             "--no-quiet",
         ]
         if archive_file is not None and recipe != "metadata":
@@ -745,73 +769,6 @@ class Runner:
         args += ["--", normalized.url]
         process = self._run(args, on_stdout=consume, progress=progress, timeout=timeout, cwd=dest)
         diagnostic = "\n".join([*diagnostics, process.stderr])
-        artifacts: list[dict] = []
-        invalid_path = False
-        seen: set[str] = set()
-        missing_required = False
-
-        def add_artifact(value: object, role: str) -> None:
-            nonlocal invalid_path
-            if not isinstance(value, str) or not value:
-                return
-            path = Path(value)
-            if not path.is_absolute():
-                path = dest / path
-            try:
-                safe_relative(dest, path)
-            except YTPError:
-                invalid_path = True
-                return
-            path = path.resolve()
-            if path.is_file() and path.stat().st_size > 0 and str(path) not in seen:
-                artifacts.append({"path": str(path), "role": role, "size": path.stat().st_size})
-                seen.add(str(path))
-
-        for event in events["file"]:
-            add_artifact(event.get("filepath"), "media")
-            value = event.get("filepath")
-            if not isinstance(value, str) or not value:
-                missing_required = True
-            else:
-                path = Path(value)
-                if not path.is_absolute():
-                    path = dest / path
-                if str(path.resolve()) not in seen:
-                    missing_required = True
-        for event in events["info"] + events["file"]:
-            info_path = event.get("infojson_filename")
-            if not info_path and isinstance(event.get("filename"), str):
-                info_path = str(Path(event["filename"]).with_suffix(".info.json"))
-            add_artifact(info_path, "infojson")
-            if recipe == "metadata":
-                if not isinstance(info_path, str) or not info_path:
-                    missing_required = True
-                else:
-                    path = Path(info_path)
-                    if not path.is_absolute():
-                        path = dest / path
-                    if str(path.resolve()) not in seen:
-                        missing_required = True
-            if isinstance(info_path, str) and info_path.endswith(".info.json"):
-                info_file = Path(info_path)
-                if not info_file.is_absolute():
-                    info_file = dest / info_file
-                prefix = info_file.name.removesuffix(".info.json")
-                # Sidecars are optional companions, never the success marker for
-                # a media recipe. No recursive directory scan per item.
-                if info_file.parent.is_dir():
-                    for candidate in info_file.parent.iterdir():
-                        if not candidate.name.startswith(prefix + "."):
-                            continue
-                        if candidate.suffix.lower() in {".vtt", ".srt", ".ass", ".lrc", ".ttml"}:
-                            add_artifact(str(candidate), "subtitle")
-                        elif candidate.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
-                            add_artifact(str(candidate), "thumbnail")
-                        elif candidate.suffix == ".description":
-                            add_artifact(str(candidate), "description")
-
-        required_role = "infojson" if recipe == "metadata" else "media"
-        required = any(artifact["role"] == required_role for artifact in artifacts)
         all_events = events["info"] + events["file"] + events["done"]
         reported_ids = {str(event["id"]) for event in all_events if event.get("id")}
         reported_extractors = {
@@ -828,7 +785,81 @@ class Runner:
                 and reported_ids != {normalized.source_id}
             )
         )
-        protocol_ok = not (malformed or process.oversized or invalid_path or process.timed_out)
+        artifacts: list[dict] = []
+        invalid_path = False
+        sidecar_error = None
+        seen: set[str] = set()
+        missing_required = False
+
+        if not (malformed or process.oversized or identity_mismatch):
+            for event in events["info"]:
+                try:
+                    event["infojson_filename"] = write_sidecar(dest, event)
+                except OSError as error:
+                    sidecar_error = redact(str(error))
+                except YTPError:
+                    invalid_path = True
+                except ValueError, TypeError, RecursionError:
+                    malformed = True
+
+        def artifact_path(value: object) -> Path | None:
+            nonlocal invalid_path
+            if not isinstance(value, str) or not value:
+                return None
+            if "\0" in value:
+                invalid_path = True
+                return None
+            try:
+                path = Path(value)
+                if not path.is_absolute():
+                    path = dest / path
+                safe_relative(dest, path)
+                return path.resolve()
+            except YTPError, ValueError, OSError:
+                invalid_path = True
+                return None
+
+        def add_artifact(value: object, role: str) -> None:
+            path = artifact_path(value)
+            if path is None:
+                return
+            if path.is_file() and path.stat().st_size > 0 and str(path) not in seen:
+                artifacts.append({"path": str(path), "role": role, "size": path.stat().st_size})
+                seen.add(str(path))
+
+        for event in events["file"]:
+            add_artifact(event.get("filepath"), "media")
+            path = artifact_path(event.get("filepath"))
+            if path is None or str(path) not in seen:
+                missing_required = True
+        for event in events["info"] + events["file"]:
+            info_path = sidecar_path(event)
+            add_artifact(info_path, "infojson")
+            if recipe == "metadata":
+                path = artifact_path(info_path)
+                if path is None or str(path) not in seen:
+                    missing_required = True
+            info_file = artifact_path(info_path)
+            if info_file is not None and info_file.name.endswith(".info.json"):
+                prefix = info_file.name.removesuffix(".info.json")
+                # Sidecars are optional companions, never the success marker for
+                # a media recipe. No recursive directory scan per item.
+                if info_file.parent.is_dir():
+                    for candidate in info_file.parent.iterdir():
+                        if not candidate.name.startswith(prefix + "."):
+                            continue
+                        if candidate.suffix.lower() in {".vtt", ".srt", ".ass", ".lrc", ".ttml"}:
+                            add_artifact(str(candidate), "subtitle")
+                        elif candidate.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+                            add_artifact(str(candidate), "thumbnail")
+                        elif candidate.suffix == ".description":
+                            add_artifact(str(candidate), "description")
+
+        required_role = "infojson" if recipe == "metadata" else "media"
+        required = any(artifact["role"] == required_role for artifact in artifacts)
+        protocol_ok = not (
+            malformed or process.oversized or invalid_path or process.timed_out or sidecar_error
+        )
         # yt-dlp does not emit a structured event for its HTTP size policy.
         # Recognize only the exact diagnostic for an explicitly supplied option
         # after a clean exit without completed media. Other failures stay failures.
@@ -911,8 +942,10 @@ class Runner:
             if invalid_path:
                 category, message = (
                     "protocol",
-                    "The engine reported a path outside the destination.",
+                    "The engine reported an invalid path or a path outside the destination.",
                 )
+            elif sidecar_error:
+                category, message = "disk", f"Cannot save sanitized metadata: {sidecar_error}"
             elif malformed or process.oversized:
                 category, message = (
                     "protocol",
@@ -920,6 +953,10 @@ class Runner:
                 )
             elif process.timed_out:
                 message = "The item exceeded its execution timeout; partial files are retained."
+            if category == "tls":
+                message = certificate_diagnostic(
+                    diagnostic, system_certs=self.system_certs, display_limit=4000
+                )
         item = (
             item_from_info(events["info"][0], source_url=normalized.url) if events["info"] else {}
         )

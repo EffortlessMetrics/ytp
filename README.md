@@ -4,7 +4,7 @@
 download engine, provides explicit output recipes, and keeps local state to
 resume and repair archives of videos, playlists, and channels.
 
-This is the **0.1.0a2 alpha** of the Python rewrite. It uses Python 3.15
+This is the **0.1.0a3 alpha** of the Python rewrite. It uses Python 3.15
 and Astral's uv, Ruff, and ty. The project began with shell and Rust implementations
 in 2024; this repository contains the new implementation.
 
@@ -15,7 +15,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and
 this alpha is:
 
 ```sh
-uv tool install --python 3.15 ytpx==0.1.0a2
+uv tool install --python 3.15 ytpx==0.1.0a3
 ytp doctor
 ```
 
@@ -163,7 +163,7 @@ Rollback also pins the restored version. Explicit `engine update` refreshes the
 dependency stack; automatic checks avoid reinstalling the same yt-dlp release.
 Upgrade YTP itself by its distribution name, `ytpx`. Package upgrades with
 `uv tool upgrade ytpx` respect the version constraint used at installation.
-The example above pins `0.1.0a2`; to select another release, repeat
+The example above pins `0.1.0a3`; to select another release, repeat
 `uv tool install --python 3.15 ytpx==VERSION` with the desired version.
 Refresh source installations with `uv tool upgrade ytpx --reinstall`.
 
@@ -171,6 +171,12 @@ Refresh source installations with `uv tool upgrade ytpx --reinstall`.
 checks the selected engine locally, without installing, updating, or falling
 back. A fresh managed installation is informational; a missing explicitly
 selected engine or pin makes doctor fail.
+
+If your network uses a CA trusted by the selected runtime's system certificate
+paths, use `ytp --system-certs URL` or set `[network] system_certs = true` in
+configuration. This keeps certificate and hostname verification enabled.
+See [certificate trust](https://github.com/EffortlessMetrics/ytp/blob/main/docs/configuration.md#certificate-trust) for the scope
+and per-run override.
 
 ## Existing files and authentication
 
@@ -188,8 +194,17 @@ ytp youtube.com/@CHANNEL --auth personal --to ./channel-archive
 ```
 
 A ledger entry or sidecar alone is not proof of acquired media. An archive stores
-the auth profile name; cookie contents stay outside it. YTP does not rotate
-accounts or retry bot challenges with another identity on its own.
+the auth profile name. New managed information sidecars omit cookie fields and
+request headers before writing, and managed metadata embedding does not attach
+raw information JSON. Existing sidecars and attachments are preserved, so files
+from earlier releases or raw yt-dlp can still contain cookies. Source metadata
+and URLs can also be private; review an archive before sharing it.
+
+Explicit browser profile paths keep the same meaning during discovery and
+acquisition. TOML paths resolve against the config directory; `auth set` anchors
+paths before saving them. yt-dlp reads and rewrites an exported cookies file, so
+use a dedicated export if its original contents must stay unchanged. YTP does
+not rotate accounts or retry bot challenges with another identity on its own.
 
 ## Recovery and advanced use
 

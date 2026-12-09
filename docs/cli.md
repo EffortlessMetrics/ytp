@@ -52,6 +52,12 @@ ytp --recipe mp3 youtu.be/VIDEO_ID
 ytp youtu.be/VIDEO_ID --recipe mp3
 ```
 
+`--system-certs` selects verified system certificate trust for that invocation;
+`--no-system-certs` returns to upstream defaults if the configuration enables it.
+These options also work with `engine install`, `engine update`, and raw `run`.
+See [certificate trust](configuration.md#certificate-trust) for CA configuration
+and the distinction between trust selection and a certificate or hostname error.
+
 Arguments after a source's `--` separator go to the managed yt-dlp option
 allowlist. Within an archive, omitting the source continues its saved work:
 

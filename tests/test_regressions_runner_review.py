@@ -265,8 +265,14 @@ def test_authentication_file_paths_are_anchored_before_child_cwd_change(tmp_path
     runner.download(
         "https://example.test/alpha.wav",
         tmp_path / "downloads",
-        auth_args=("--cookies", "cookies.txt", "--netrc-location=netrc.txt"),
+        auth_args=(
+            "--cookies",
+            "cookies.txt",
+            "--netrc-location=netrc.txt",
+            "--cookies-from-browser=firefox:./profile::Work",
+        ),
     )
     arguments = json.loads(captured.read_text())
     assert arguments[arguments.index("--cookies") + 1] == str(tmp_path / "cookies.txt")
     assert f"--netrc-location={tmp_path / 'netrc.txt'}" in arguments
+    assert f"--cookies-from-browser=firefox:{tmp_path / 'profile'}::Work" in arguments

@@ -5,7 +5,7 @@ selection, transfer, and post-processing. YTP owns explicit user intent, engine
 selection, persistent work state, and the evidence needed to resume or repair an
 archive.
 
-This document describes the implementation in `0.1.0a2`. The Python package is an
+This document describes the implementation in `0.1.0a3`. The Python package is an
 application; its internal classes are not a stable public Python API.
 
 ## Components and ownership
@@ -14,14 +14,16 @@ application; its internal classes are not a stable public Python API.
 | --- | --- |
 | [`cli.py`](../src/ytp/cli.py) | Commands, exit status, human output, and versioned JSON envelopes. Progress goes to stderr. |
 | [`config.py`](../src/ytp/config.py) | Typed TOML validation, application paths, and named authentication references. |
+| [`network.py`](../src/ytp/network.py) | Explicit verified certificate trust selection and certificate-failure guidance. |
 | [`sources.py`](../src/ytp/sources.py) | URL normalization and explicit video, playlist, channel, or section intent. |
 | [`engine.py`](../src/ytp/engine.py), [`_update.py`](../src/ytp/_update.py) | Managed engine generations, local version policy, activation, rollback, and a bounded background updater. |
 | [`runner.py`](../src/ytp/runner.py) | The yt-dlp subprocess boundary, recipes, structured output parsing, and provisional error classification. |
+| [`metadata.py`](../src/ytp/metadata.py) | Recursive removal of request credentials before writing new managed information sidecars. |
 | [`processes.py`](../src/ytp/processes.py), [`_supervise.py`](../src/ytp/_supervise.py), [`windows_job.py`](../src/ytp/windows_job.py) | Process ownership, inherited POSIX lock leases, cancellation, and bounded shutdown. |
 | [`service.py`](../src/ytp/service.py) | Discovery, acquisition planning, archive synchronization, retries, receipts, and stopping after shared failures. |
 | [`archive.py`](../src/ytp/archive.py) | Archive identity, SQLite state, artifact evidence, adoption, audit, exclusions, and recoverable repair. |
 | [`dependencies.py`](../src/ytp/dependencies.py) | Local FFmpeg and ffprobe resolution and bounded version checks. |
-| [`common.py`](../src/ytp/common.py) | Advisory locks, atomic JSON replacement, path containment, and diagnostic redaction. |
+| [`common.py`](../src/ytp/common.py) | Advisory locks, atomic JSON replacement and exclusive publication, path containment, and diagnostic redaction. |
 
 The application uses Python 3.15 or newer. uv installs dependencies and builds
 the package through `uv_build`; Ruff and ty check the code. yt-dlp runs in a
@@ -139,6 +141,12 @@ official PyPI as the package index. The supported options are documented by
 [uv](https://docs.astral.sh/uv/reference/cli/) and the dependency requirements by
 [yt-dlp](https://github.com/yt-dlp/yt-dlp#dependencies).
 
+The explicit `network.system_certs` policy reaches the shared discovery/download
+arguments, raw execution, managed installers, and detached update workers.
+Installer isolation restores only the selected `UV_SYSTEM_CERTS` value after
+discarding ambient uv configuration. Trust selection does not change engine
+generations, archive identity, acquisition variants, or certificate verification.
+
 ## Acquisitions and evidence
 
 The database separates these objects:
@@ -171,7 +179,8 @@ Missing entries are retained locally. YTP does not infer remote deletion from
 absence in a later scan.
 
 Live, upcoming, and still-processing media are deferred. Bot challenges, rate
-limits, and disk failures stop further related work. Repeated transient failures
+limits, disk failures, and certificate verification failures stop further related work.
+Repeated transient failures
 also stop a run at the configured threshold. The application does not switch
 accounts, rotate proxies, or acquire new credentials automatically.
 
@@ -236,6 +245,23 @@ files. Archive manifests can hold a profile name; cookie contents do not belong
 in archive state. Explicit plugin directories are opt-in executable code.
 Python's isolated mode and disabled ambient plugin discovery reduce unintended
 imports; they do not sandbox deliberately enabled plugins.
+
+Managed acquisition disables upstream information-JSON writing and attachment.
+The `before_dl` event carries rich metadata over the bounded subprocess pipe;
+cookie fields and request-header maps are removed recursively at ingestion.
+After the child exits, YTP writes sanitized sidecars atomically under the
+destination lock. Metadata-only recipes use the same boundary. A sidecar may
+accompany a failed acquisition but cannot satisfy a media recipe. Invalid,
+oversized, or conflicting-identity events are not persisted as new sidecars.
+
+The no-overwrite policy preserves existing sidecars and attachments. It does
+not retroactively sanitize earlier files. Destination locks coordinate YTP
+writers. New sidecars also use atomic publication without replacement, so a
+competing file created by another program is preserved. A publication collision
+or unsupported filesystem produces a disk failure and retains acquired media;
+there is no fallback to an overwriting or partially written destination.
+Raw `run` retains the upstream persistence behavior selected by its native
+arguments.
 
 Optional receipts keep a bounded, redacted operational summary. Raw process
 output and complete argument vectors are not persisted by default.

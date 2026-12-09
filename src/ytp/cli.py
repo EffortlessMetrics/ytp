@@ -6,7 +6,7 @@ import argparse
 import json
 import shutil
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from ytp.archive import Archive
 from ytp.common import YTPError, redact, sanitize_text
 from ytp.config import DEFAULT_CONFIG, config_path, load_settings, save_auth
 from ytp.dependencies import media_tools
+from ytp.network import system_certificate_args
 from ytp.runner import run_raw
 from ytp.service import Application
 from ytp.sources import SourceError, normalize_source
@@ -65,6 +66,12 @@ def _common(parser: argparse.ArgumentParser, *, child: bool = False) -> None:
     )
     parser.add_argument(
         "--no-history", action="store_true", default=default, help="do not save a run receipt"
+    )
+    parser.add_argument(
+        "--system-certs",
+        action=argparse.BooleanOptionalAction,
+        default=default,
+        help="use system certificate trust while retaining TLS verification",
     )
 
 
@@ -383,6 +390,8 @@ def main(argv: list[str] | None = None) -> int:
             _print_result({"config": str(path), "created": True}, bool(args.json))
             return 0
         settings = load_settings(args.config, data_dir=args.data_dir)
+        if args.system_certs is not None:
+            settings = replace(settings, system_certs=args.system_certs)
         app = Application(
             settings,
             offline=bool(args.offline),
@@ -525,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
                     "config": str(settings.config_file),
                     "config_exists": settings.config_file.is_file(),
                     "data_dir": str(settings.data_dir),
+                    "network": {"system_certs": settings.system_certs},
                     "engine": engine,
                     "ffmpeg": dependencies["ffmpeg"].path
                     if dependencies["ffmpeg"].available
@@ -617,7 +627,13 @@ def main(argv: list[str] | None = None) -> int:
                 auth_args = settings.auth_args(args.auth)
                 engine = app.manager.resolve()
                 app.manager.maybe_update_background()
-                command = [*engine.command, "--ignore-config", *native_args, *auth_args]
+                command = [
+                    *engine.command,
+                    "--ignore-config",
+                    *system_certificate_args(settings.system_certs),
+                    *native_args,
+                    *auth_args,
+                ]
                 command.extend(passthrough)
                 return run_raw(command)
             case _:

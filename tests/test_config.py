@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from ytp.common import YTPError
-from ytp.config import DEFAULT_CONFIG, Settings, load_settings, save_auth
+from ytp.config import DEFAULT_CONFIG, Settings, absolute_browser_spec, load_settings, save_auth
 
 
 @pytest.fixture
@@ -105,6 +105,8 @@ ffmpeg_location = "tools/ffmpeg"
 root = "archives"
 [auth.exported]
 cookies_file = "private/cookies.txt"
+[auth.browser]
+browser = "firefox:./profiles/test::Work"
 """)
     unrelated = tmp_path / "other"
     unrelated.mkdir()
@@ -117,6 +119,10 @@ cookies_file = "private/cookies.txt"
     assert settings.ffmpeg_location == str(base / "tools/ffmpeg")
     assert settings.engine_executable == str(base / "tools/yt-dlp")
     assert settings.auth["exported"]["cookies_file"] == str(base / "private/cookies.txt")
+    assert settings.auth_args("browser") == (
+        "--cookies-from-browser",
+        f"firefox:{base / 'profiles/test'}::Work",
+    )
 
 
 def test_bare_executable_preserves_path_search(isolated_config: Path) -> None:
@@ -151,3 +157,81 @@ def test_auth_cookie_file_is_checked_when_used(tmp_path: Path) -> None:
     save_auth(settings, "personal", {"cookies_file": str(tmp_path / "absent")})
     with pytest.raises(YTPError, match="missing"):
         settings.auth_args("personal")
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "firefox",
+        "firefox:default-release",
+        "firefox::Work",
+        "firefox:default-release::none",
+        "chrome:Profile 1",
+        "chrome+gnomekeyring:Profile 1",
+        "chrome+basictext",
+    ],
+)
+def test_browser_profile_names_keep_upstream_semantics(tmp_path: Path, spec: str) -> None:
+    assert absolute_browser_spec(spec, tmp_path) == spec
+    assert absolute_browser_spec(spec, None) == spec
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ("firefox:./profile", "firefox:{base}/profile"),
+        ("firefox:profile/", "firefox:{base}/profile"),
+        ("firefox:profiles/test::Work", "firefox:{base}/profiles/test::Work"),
+        ("chrome+gnomekeyring:./Profile 1", "chrome+gnomekeyring:{base}/Profile 1"),
+    ],
+)
+def test_browser_profile_paths_preserve_keyring_and_container(
+    tmp_path: Path, spec: str, expected: str
+) -> None:
+    # Construct the expectation with native separators for the platform matrix.
+    path, *container = expected.split("::")
+    prefix, relative = path.split("{base}/")
+    result = f"{prefix}{tmp_path / relative}"
+    if container:
+        result += f"::{container[0]}"
+    assert absolute_browser_spec(spec, tmp_path) == result
+
+
+def test_browser_profile_expansion_happens_before_path_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = tmp_path / "profiles/test"
+    monkeypatch.setenv("YTP_FIXTURE_PROFILE", str(profile))
+    assert absolute_browser_spec("firefox:$YTP_FIXTURE_PROFILE::none", None) == (
+        f"firefox:{profile}::none"
+    )
+
+
+def test_auth_set_anchors_browser_path_before_persisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(tmp_path / "config", tmp_path / "data")
+    monkeypatch.chdir(tmp_path)
+    profile = {"browser": "firefox:profiles/test::Work"}
+    save_auth(settings, "personal", profile)
+    assert profile == {"browser": "firefox:profiles/test::Work"}
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    expected = f"firefox:{tmp_path / 'profiles/test'}::Work"
+    assert settings.auth_args("personal") == ("--cookies-from-browser", expected)
+    assert json.loads((settings.data_dir / "auth.json").read_text()) == {
+        "personal": {"browser": expected}
+    }
+
+
+def test_legacy_relative_browser_reference_requires_explicit_repair(tmp_path: Path) -> None:
+    settings = Settings(tmp_path / "config", tmp_path / "data")
+    settings.data_dir.mkdir()
+    stored = settings.data_dir / "auth.json"
+    stored.write_text(json.dumps({"personal": {"browser": "firefox:profiles/test"}}))
+    before = stored.read_bytes()
+    assert settings.auth_profiles() == {"personal": {"browser": "firefox:profiles/test"}}
+    with pytest.raises(YTPError, match="re-save.*ytp auth set"):
+        settings.auth_args("personal")
+    assert stored.read_bytes() == before
