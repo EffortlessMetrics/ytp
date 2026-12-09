@@ -123,6 +123,10 @@ Explicit plugin directories follow [yt-dlp's plugin
 layout](https://github.com/yt-dlp/yt-dlp#plugins). Ambient plugin discovery is
 disabled. Plugins are executable code and require deliberate configuration;
 YTP does not automatically install third-party plugin packages or their dependencies.
+A missing configured plugin directory is reported before engine fallback or
+installation; installing another generation cannot repair that path. Passive
+`engine status` remains available, and `doctor` reports the configuration failure
+without changing engine state.
 
 ## Authentication references
 
@@ -165,6 +169,14 @@ Existing sidecars and media attachments are not rewritten. A file acquired by an
 earlier version or raw `run` can therefore still contain cookies. This change does
 not sanitize arbitrary source text, signed URLs, or an existing archive, and raw
 `run` continues to follow the native options you supply.
+
+Before reusing an existing information sidecar, YTP requires a regular file no
+larger than 16 MiB containing a JSON object with the matching media ID. An existing
+extractor identity, and an existing webpage URL for a generic extractor, must
+also agree with the current extraction. Older sidecars containing only the
+matching ID remain supported. Invalid or conflicting sidecars are preserved and
+reported as failures, rather than counted as acquired metadata. Inspect the file
+or choose a different destination before retrying.
 
 ## Extra options and variants
 

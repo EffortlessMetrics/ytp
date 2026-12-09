@@ -1,10 +1,12 @@
-"""Archive boundaries required by adopting existing files on the ordinary URL path."""
+"""Archive boundaries for initial and explicitly requested adoption of existing files."""
 
 from __future__ import annotations
 
 import json
 import os
 import sqlite3
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -113,8 +115,9 @@ def test_filtered_adoption_does_not_guess_generic_ledger_identity(archive: Archi
 
 @pytest.mark.parametrize("extractor", ["Youtube", "Generic"])
 @pytest.mark.parametrize("extension", ["mp3", "m4a", "webm", "mp4"])
+@pytest.mark.parametrize("filtered", [False, True])
 def test_audio_conversion_cannot_satisfy_a_known_video_original(
-    archive: Archive, extractor: str, extension: str
+    archive: Archive, extractor: str, extension: str, filtered: bool
 ) -> None:
     metadata = item(
         extractor_key=extractor,
@@ -135,7 +138,9 @@ def test_audio_conversion_cannot_satisfy_a_known_video_original(
     audio.write_bytes(b"the existing explicit audio conversion")
     before = {path: path.read_bytes() for path in (sidecar, audio)}
 
-    result = archive.adopt(item_keys={item_key(metadata)}, include_ledger=False)
+    result = archive.adopt(
+        item_keys={item_key(metadata)} if filtered else None, include_ledger=False
+    )
 
     assert result["adopted"] == 0
     assert result["metadata_only"] == 1
@@ -144,7 +149,10 @@ def test_audio_conversion_cannot_satisfy_a_known_video_original(
     assert {path: path.read_bytes() for path in before} == before
 
 
-def test_original_generic_audio_remains_eligible_for_filtered_adoption(archive: Archive) -> None:
+@pytest.mark.parametrize("filtered", [False, True])
+def test_original_generic_audio_remains_eligible_for_adoption(
+    archive: Archive, filtered: bool
+) -> None:
     metadata = item(
         extractor_key="Generic",
         webpage_url="https://example.test/alpha.wav",
@@ -156,14 +164,19 @@ def test_original_generic_audio_remains_eligible_for_filtered_adoption(archive: 
     (archive.root / "alpha.info.json").write_text(json.dumps(metadata), encoding="utf-8")
     (archive.root / "alpha.wav").write_bytes(b"original audio fixture")
 
-    result = archive.adopt(item_keys={item_key(metadata)}, include_ledger=False)
+    result = archive.adopt(
+        item_keys={item_key(metadata)} if filtered else None, include_ledger=False
+    )
 
     assert result["adopted"] == 1
     assert archive.status()["acquisitions"] == {"complete": 1}
     assert archive.plan() == []
 
 
-def test_audio_sidecar_does_not_describe_a_separate_video_container(archive: Archive) -> None:
+@pytest.mark.parametrize("filtered", [False, True])
+def test_audio_sidecar_does_not_describe_a_separate_video_container(
+    archive: Archive, filtered: bool
+) -> None:
     metadata = item(vcodec="none", acodec="opus", ext="webm")
     (archive.root / "alpha.info.json").write_text(json.dumps(metadata), encoding="utf-8")
     audio = archive.root / "alpha.webm"
@@ -171,7 +184,9 @@ def test_audio_sidecar_does_not_describe_a_separate_video_container(archive: Arc
     video = archive.root / "alpha.mkv"
     video.write_bytes(b"separate original-video presence fixture")
 
-    result = archive.adopt(item_keys={item_key(metadata)}, include_ledger=False)
+    result = archive.adopt(
+        item_keys={item_key(metadata)} if filtered else None, include_ledger=False
+    )
 
     assert result["adopted"] == 1
     with archive._connection() as db:
@@ -181,8 +196,9 @@ def test_audio_sidecar_does_not_describe_a_separate_video_container(archive: Arc
 
 
 @pytest.mark.parametrize("alias", [False, True])
-def test_filtered_adoption_leaves_nested_managed_archive_ownership_alone(
-    archive: Archive, alias: bool
+@pytest.mark.parametrize("filtered", [False, True])
+def test_adoption_leaves_nested_managed_archive_ownership_alone(
+    archive: Archive, alias: bool, filtered: bool
 ) -> None:
     nested = Archive.create(archive.root / "prior-channel", archive.manifest["source_url"])
     sidecar, media = legacy_files(nested.root / "2024", item())
@@ -192,16 +208,20 @@ def test_filtered_adoption_leaves_nested_managed_archive_ownership_alone(
         symlink_or_skip(archive.root / sidecar.name, sidecar)
         symlink_or_skip(archive.root / media.name, media)
 
-    result = archive.adopt(item_keys={item_key(item())})
+    result = archive.adopt(item_keys={item_key(item())} if filtered else None)
 
     assert result["adopted"] == result["invalid"] == result["metadata_only"] == 0
     assert archive.status()["items"] == 0
+    assert archive.plan(repair=True) == []
     assert nested.status()["acquisitions"] == {"complete": 1}
     assert nested.database_path.read_bytes() == nested_before
     assert media.read_bytes() == b"legacy media bytes"
 
 
-def test_filtered_adoption_cannot_share_nested_media_through_an_alias(archive: Archive) -> None:
+@pytest.mark.parametrize("filtered", [False, True])
+def test_adoption_cannot_share_nested_media_through_an_alias(
+    archive: Archive, filtered: bool
+) -> None:
     nested = Archive.create(archive.root / "prior-channel", archive.manifest["source_url"])
     _, media = legacy_files(nested.root, item())
     assert nested.adopt()["adopted"] == 1
@@ -209,13 +229,95 @@ def test_filtered_adoption_cannot_share_nested_media_through_an_alias(archive: A
     (archive.root / "alpha.info.json").write_text(json.dumps(item()), encoding="utf-8")
     symlink_or_skip(archive.root / "alpha.mp4", media)
 
-    result = archive.adopt(item_keys={item_key(item())})
+    result = archive.adopt(item_keys={item_key(item())} if filtered else None)
 
     assert result["adopted"] == result["invalid"] == 0
     assert result["metadata_only"] == 1
     assert archive.status()["acquisitions"] == {}
     assert nested.database_path.read_bytes() == nested_before
     assert media.read_bytes() == b"legacy media bytes"
+
+
+@pytest.mark.parametrize("alias", ["none", "file", "directory"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_legacy_parent_ownership_cannot_quarantine_nested_archive_files(
+    archive: Archive, alias: str, resume: bool
+) -> None:
+    nested = Archive.create(archive.root / "prior-channel", archive.manifest["source_url"])
+    media_item = item()
+    sidecar, media = legacy_files(nested.root, media_item)
+    nested.adopt()
+    owned_metadata = archive.root / "a-local-description.txt"
+    owned_metadata.write_bytes(b"unrelated parent artifact that sorts first")
+    if alias == "file":
+        parent_media = archive.root / media.name
+        symlink_or_skip(parent_media, media)
+    elif alias == "directory":
+        directory_alias = archive.root / "child-alias"
+        symlink_or_skip(directory_alias, nested.root, directory=True)
+        parent_media = directory_alias / media.name
+    else:
+        parent_media = media
+
+    # Recreate the parent acquisition that older explicit adoption could record,
+    # including its canonicalized path when the input was an alias.
+    archive.record_discovery([media_item], complete=False, origin="adoption")
+    archive.record_result(
+        media_item,
+        "original",
+        {
+            "status": "complete",
+            "artifacts": [
+                {"path": owned_metadata, "role": "metadata", "required": False},
+                {"path": sidecar, "role": "metadata", "required": False},
+                {"path": parent_media, "role": "media"},
+            ],
+        },
+    )
+    # The child acquires a replacement. Its evidence is current; the parent's
+    # erroneous old acquisition now sees a size mismatch and requests repair.
+    media.write_bytes(b"replacement media acquired by the child archive")
+    nested.record_result(
+        media_item,
+        "original",
+        {"status": "complete", "artifacts": [str(media), str(sidecar)]},
+    )
+    planned = archive.plan(repair=True)[0]
+    if resume:
+        repair_id = uuid.uuid4().hex
+        with archive._connection(write=True) as db:
+            paths = [row[0] for row in db.execute("SELECT path FROM artifacts ORDER BY path")]
+            db.execute("UPDATE acquisitions SET status='repairing'")
+        atomic_json(
+            archive.meta / "repairs" / f"{repair_id}.json",
+            {
+                "schema_version": 1,
+                "archive_id": archive.manifest["archive_id"],
+                "repair_id": repair_id,
+                "item_key": item_key(media_item),
+                "recipe": "original",
+                "started_at": datetime.now(UTC).isoformat(),
+                "phase": "prepared",
+                "paths": paths,
+            },
+        )
+    child_status = nested.status()
+    before = {
+        path: path.read_bytes()
+        for path in (owned_metadata, sidecar, media, nested.database_path, archive.database_path)
+    }
+
+    with pytest.raises(ArchiveError, match="nested archive"):
+        if resume:
+            Archive.open(archive.root).recover_interrupted()
+        else:
+            archive.prepare_repair(planned)
+
+    assert {path: path.read_bytes() for path in before} == before
+    assert nested.status() == child_status
+    assert child_status["acquisitions"] == {"complete": 1}
+    assert child_status["missing"] == 0
+    assert not [path for path in (archive.meta / "quarantine").rglob("*") if path.is_file()]
 
 
 def test_explicit_relative_ledger_is_relative_to_invocation_directory(

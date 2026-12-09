@@ -225,6 +225,33 @@ with the changed bytes. Recording an audit also preserves the acquired-size
 baseline. Only a successful corresponding check, where applicable, or a new
 successful acquisition can replace that evidence.
 
+For metadata recipes, `--probe` also checks required `.info.json` files for valid
+JSON up to 16 MiB and a matching media ID. Conflicting extractor fields or Generic
+webpage URLs fail that check; matching legacy files containing only an ID remain
+valid. Empty objects and files describing another item produce a probe failure.
+Recording that failure makes older, incorrectly completed metadata acquisitions
+eligible for explicit repair while preserving their bytes and verification
+baselines until repair is requested.
+
+For a YouTube acquisition with the exact baseline recipe `original`, `--probe`
+also requires an actual video stream across its required media files. Attached
+cover art does not satisfy that requirement. A readable audio-only acquisition
+reports a probe failure explaining the missing video. An audio copy beside a
+required video remains valid; missing or unreadable media retains its own
+failure instead of making the audit infer absent video from incomplete evidence.
+
+This check provides recovery for older releases that could explicitly adopt an
+audio conversion as an original YouTube video. A read-only probe leaves the
+acquisition unchanged. Recording the failure with `--probe --record` makes it
+eligible for a subsequent `sync PATH --repair`, which preserves the recorded
+files in quarantine before reacquisition.
+
+Generic sources, `audio`/`mp3` recipes, and custom `original@...` variants retain
+their audio-or-video structural check. Custom format choices can intentionally
+request audio, and older generic acquisition records do not retain enough
+source-format evidence to infer an original-video requirement. Those historical
+generic cases require review of the source and requested output.
+
 `audit --record` updates state; it does not download or quarantine anything.
 `--probe` requires FFprobe and honors the configured FFmpeg tool location.
 
@@ -286,6 +313,11 @@ moves before another download begins. A malformed journal, unknown acquisition,
 unrecorded path, or conflicting original and quarantine file stops recovery
 rather than moving unrelated data. Quarantine has no automatic deletion policy.
 
+Repair also stops before moving files owned by a nested YTP archive. This check
+applies to older acquisition records and interrupted repair journals as well as
+new work. Those records remain available for ownership review; YTP does not
+silently discard them or transfer the nested archive's files to its parent.
+
 ## Adopt an existing archive
 
 ```sh
@@ -300,6 +332,13 @@ media files beside them. It leaves their names, locations, bytes, and the legacy
 ledger unchanged. Thumbnails, sidecars without media, and intermediate fragment
 files do not establish an original-media acquisition. `--recipe metadata` makes
 metadata-only adoption explicit.
+
+Both initial indexing and explicit `adopt` leave nested YTP archives under their
+own ownership, including files reached through an alias. For a known video
+source, files identified as audio-only by their extension or sidecar fields
+cannot satisfy `original`. Adoption uses those records and file presence;
+`audit --probe` inspects the actual streams. Original audio from an audio-only
+source remains eligible for adoption.
 
 By default, adoption reads `downloaded.txt` inside the archive if present. An
 explicit `--ledger` path is relative to the working directory; a missing or

@@ -1,6 +1,6 @@
 # Verification
 
-YTP `0.1.0a3` is an alpha. Its tests cover local behavior,
+YTP `0.1.0a4` is an alpha. Its tests cover local behavior,
 failure recovery, and actual yt-dlp integration against controlled media.
 Successful local tests do not establish that a particular remote service,
 account, browser profile, or filesystem will behave identically.
@@ -152,6 +152,41 @@ every native trust store. Successful live YouTube media acquisition, full-channe
 completeness, personal-account access, and Chromium keychain decryption remain
 unqualified. The captured media denial does not establish a PO-token,
 authentication, or extractor defect.
+
+## Adoption and reuse follow-up, December 9, 2026
+
+The `0.1.0a4` review reproduced incorrect completion and ownership through explicit
+adoption. Local fixtures showed audio-only output satisfying a known video
+original, and a parent archive claiming a child archive's files before moving
+them during repair. The fixes apply the existing adoption boundaries to explicit
+commands and reject nested ownership before repair moves, including recovery of
+older prepared journals. Tests cover direct paths and aliases, unchanged child
+state, and legitimate original audio.
+
+Historical false-completion fixtures also exercise the supported recovery path.
+Explicit probing requires actual video for baseline YouTube originals, across
+the required media collectively, and rejects cover art as video evidence. It
+validates required metadata-only sidecars against the recorded item. Read-only
+audits leave state unchanged; `--record` retains failed probe evidence, and
+explicit repair preserves the old files in quarantine. Independent hash and size
+evidence, historical completion status, generic audio, and deliberate audio
+variants retain their meanings. The video check does not infer missing historical
+format intent for generic extractors or custom variants.
+
+Actual yt-dlp against a generated localhost audio file reproduced metadata-only
+success from malformed JSON and a sidecar for another item. Reuse now validates
+the existing file without rewriting it. Malformed, oversized, deeply nested, and
+conflicting inputs fail without exposing their contents; a matching legacy
+ID-only sidecar remains accepted. Nonregular files are rejected before reading,
+and rejected metadata is not reported as an acquired artifact.
+
+Engine tests separately reproduce missing plugin directories being mistaken for
+broken managed generations. Resolution and explicit installation operations now
+report the configuration error before installing or changing state. Passive
+inventory and read-only health checks remain available.
+
+These checks use local files, synthetic state, and localhost integration. They do
+not add live-media or personal-account qualification to the observations above.
 
 ## Qualification boundaries
 

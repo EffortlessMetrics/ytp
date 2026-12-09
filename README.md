@@ -4,7 +4,7 @@
 download engine, provides explicit output recipes, and keeps local state to
 resume and repair archives of videos, playlists, and channels.
 
-This is the **0.1.0a3 alpha** of the Python rewrite. It uses Python 3.15
+This is the **0.1.0a4 alpha** of the Python rewrite. It uses Python 3.15
 and Astral's uv, Ruff, and ty. The project began with shell and Rust implementations
 in 2024; this repository contains the new implementation.
 
@@ -15,7 +15,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and
 this alpha is:
 
 ```sh
-uv tool install --python 3.15 ytpx==0.1.0a3
+uv tool install --upgrade --python 3.15 ytpx==0.1.0a4
 ytp doctor
 ```
 
@@ -163,8 +163,8 @@ Rollback also pins the restored version. Explicit `engine update` refreshes the
 dependency stack; automatic checks avoid reinstalling the same yt-dlp release.
 Upgrade YTP itself by its distribution name, `ytpx`. Package upgrades with
 `uv tool upgrade ytpx` respect the version constraint used at installation.
-The example above pins `0.1.0a3`; to select another release, repeat
-`uv tool install --python 3.15 ytpx==VERSION` with the desired version.
+The example above pins `0.1.0a4`; to select another release, repeat
+`uv tool install --upgrade --python 3.15 ytpx==VERSION` with the desired version.
 Refresh source installations with `uv tool upgrade ytpx --reinstall`.
 
 `engine status` reports saved configuration and generations. `doctor` also
