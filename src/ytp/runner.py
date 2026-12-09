@@ -805,6 +805,9 @@ class Runner:
             nonlocal invalid_path
             if not isinstance(value, str) or not value:
                 return None
+            if "\0" in value:
+                invalid_path = True
+                return None
             try:
                 path = Path(value)
                 if not path.is_absolute():

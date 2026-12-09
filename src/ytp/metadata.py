@@ -87,6 +87,8 @@ def write_sidecar(root: Path, event: dict) -> str | None:
     value = sidecar_path(event)
     if value is None:
         return None
+    if "\0" in value:
+        raise YTPError("The engine reported an invalid metadata sidecar path")
     path = Path(value)
     if not path.is_absolute():
         path = root / path
