@@ -21,7 +21,7 @@ from ytp.runner import Discovery, Runner, validate_extra_args
 from ytp.sources import YOUTUBE_HOSTS, Source, normalize_source
 
 SUCCESS = {"success", "complete", "downloaded", "metadata"}
-BLOCKING = {"bot", "rate_limit", "rate-limit", "disk", "disk_full", "identity"}
+BLOCKING = {"bot", "rate_limit", "rate-limit", "disk", "disk_full", "identity", "tls"}
 TRANSIENT = {"network", "extractor", "unknown", "protocol", "identity_mismatch", "recipe_mismatch"}
 LIVE = {"is_live", "is_upcoming", "post_live"}
 
@@ -98,6 +98,7 @@ class Application:
                 auto_update=settings.auto_update,
                 update_interval=settings.update_interval,
                 plugins=settings.plugin_dirs,
+                system_certs=settings.system_certs,
             )
         return self._manager
 
@@ -108,6 +109,7 @@ class Application:
                 self._engine.command,
                 self._engine.version,
                 ffmpeg_location=self.settings.ffmpeg_location,
+                system_certs=self.settings.system_certs,
             )
             if not self.offline:
                 self.manager.maybe_update_background()
@@ -519,9 +521,15 @@ class Application:
             return result
         if archive is None:
             if not discovery.items:
+                tls_error = next(
+                    (error for error in discovery.errors if error.get("category") == "tls"),
+                    None,
+                )
+                if tls_error:
+                    self.circuit.reason = "tls"
                 raise YTPError(
                     "No accessible items were discovered; no archive was created. "
-                    "Use inspect for details."
+                    + (str(tls_error["message"]) if tls_error else "Use inspect for details.")
                 )
             base, variant, effective_args = self._archive_recipe(
                 None, recipe, extra_args, persist=False

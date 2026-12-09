@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.0a3 (alpha)
+
+- Remove cookie fields and request headers recursively before writing new
+  managed information sidecars. Disable upstream information-JSON persistence
+  and attachment, including with `--embed-metadata`, so failed or interrupted
+  jobs cannot leave an unsanitized new sidecar. Preserve existing files.
+- Anchor explicit browser profile paths consistently for discovery and
+  acquisition. Resolve TOML references against the config directory and save
+  absolute paths with `auth set`; preserve profile names, keyrings, and containers.
+  Report ambiguous older saved relative paths with a repair instruction.
+- Document yt-dlp's read/write contract for exported cookie files and qualify
+  synthetic Firefox-container authentication against actual local media.
+
+- Add explicit system certificate trust through `[network] system_certs` and
+  `--system-certs` / `--no-system-certs`. Apply it to discovery, downloads, raw
+  execution, managed installers, and background updates while retaining TLS
+  certificate and hostname verification.
+- Classify certificate verification failures as `tls`, preserve their cause and
+  trust guidance, and stop repeated channel probes and acquisitions after that
+  shared failure. Doctor reports the selected trust policy without a network probe.
+
 ## 0.1.0a2 (alpha)
 
 - Retain POSIX archive, destination, and installer locks through a supervisor

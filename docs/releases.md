@@ -1,20 +1,20 @@
 # Publishing the alpha
 
-This procedure covers `ytpx==0.1.0a2`. The project, Python module, and installed
+This procedure covers `ytpx==0.1.0a3`. The project, Python module, and installed
 command are YTP / `ytp`; the Python distribution is `ytpx`.
 
 On December 9, 2026, PyPI rejected pending-publisher setup for `ytp` with
 "This project already exists." The approved fallback `ytpx` was accepted as a
-pending publisher. That configuration does not establish publication or name
-ownership; the first successful upload creates the project.
-
-Source installation remains usable while publication is pending. No merge,
-tag push, or GitHub release publishes automatically.
+pending publisher. The first successful upload published `0.1.0a2` and created
+the [PyPI project](https://pypi.org/project/ytpx/0.1.0a2/) on that date. Later
+versions use the established publisher. No merge, tag push, or GitHub release
+publishes automatically.
 
 ## One-time publisher setup
 
-Use the PyPI account that will own the project to configure a pending GitHub
-trusted publisher with these exact values:
+The established GitHub trusted publisher uses these exact values. For a new
+project, its owner would configure these as a pending publisher before the
+first upload:
 
 | Field | Value |
 | --- | --- |
@@ -49,7 +49,7 @@ Do not silently switch the package name inside a publishing job.
 3. Retain the qualification limits in [verification](verification.md). Local
    integration and platform checks do not establish a complete live YouTube
    archive or qualify a user's browser-cookie profile.
-4. Create the version tag, such as `v0.1.0a2`, on the reviewed commit. Confirm the
+4. Create the version tag, such as `v0.1.0a3`, on the reviewed commit. Confirm the
    executable version and `pyproject.toml` version agree.
 5. Dispatch **Publish alpha** from that tag and supply its full reviewed commit
    SHA in `expected_sha`. The workflow rejects branches, mismatched tags, version

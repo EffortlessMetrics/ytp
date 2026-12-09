@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -35,6 +36,9 @@ def config_path() -> Path:
 DEFAULT_CONFIG = """# YTP settings. See docs/configuration.md for the full contract.
 schema_version = 1
 
+[network]
+system_certs = false
+
 [engine]
 provider = "managed"
 channel = "stable"
@@ -56,7 +60,8 @@ failure_threshold = 3
 subtitle_languages = ["en.*"]
 
 # Store authentication references here or use `ytp auth set`.
-# Cookies themselves stay outside archives and diagnostics.
+# New managed information sidecars omit request cookies and headers.
+# Existing files and raw yt-dlp output retain their original contents.
 # [auth.personal]
 # browser = "firefox"
 # [auth.exported]
@@ -69,6 +74,38 @@ def _path(value: str, base: Path) -> Path:
         raise YTPError("Configuration paths must be nonempty strings without NUL characters")
     expanded = Path(os.path.expandvars(value)).expanduser()
     return (expanded if expanded.is_absolute() else base / expanded).resolve()
+
+
+def absolute_browser_spec(value: str, base: Path | None) -> str:
+    """Anchor a browser profile path without changing upstream profile names."""
+    # Preserve yt-dlp's BROWSER[+KEYRING][:PROFILE][::CONTAINER] grammar.
+    match = re.fullmatch(
+        r"(?x)[^+:]+(?:\s*\+\s*[^:]+)?"
+        r"(?:\s*:\s*(?!:)(?P<profile>.+?))?(?:\s*::\s*.+)?",
+        value,
+    )
+    if match is None or match["profile"] is None:
+        return value  # Browser/keyring validation belongs to the selected engine.
+    expanded_value = os.path.expandvars(os.path.expanduser(match["profile"]))
+    if not any(sep in expanded_value for sep in (os.path.sep, os.path.altsep) if sep):
+        return value  # A bare profile name is resolved by the browser backend.
+    path = Path(expanded_value)
+    if not path.is_absolute():
+        if base is None:
+            raise YTPError(
+                "Saved browser profile path is relative; re-save it with 'ytp auth set' "
+                "from the intended working directory"
+            )
+        path = base / path
+    path = path.resolve()
+    start, end = match.span("profile")
+    return f"{value[:start]}{path}{value[end:]}"
+
+
+def _absolute_auth_profile(profile: dict[str, str], base: Path) -> dict[str, str]:
+    if "cookies_file" in profile:
+        return {"cookies_file": str(_path(profile["cookies_file"], base))}
+    return {"browser": absolute_browser_spec(profile["browser"], base)}
 
 
 def _table(data: dict, name: str, allowed: set[str]) -> dict:
@@ -98,6 +135,7 @@ class Settings:
     auto_update: bool = True
     update_interval: float = 86400
     plugin_dirs: tuple[str, ...] = ()
+    system_certs: bool = False
     recipe: str = "original"
     download_dir: Path | None = None
     archive_root: Path | None = None
@@ -128,7 +166,7 @@ class Settings:
             if not path.is_file():
                 raise YTPError(f"Cookies file for profile {name!r} is missing")
             return ("--cookies", str(path))
-        return ("--cookies-from-browser", profile["browser"])
+        return ("--cookies-from-browser", absolute_browser_spec(profile["browser"], None))
 
 
 def validate_auth(profile: Any) -> None:
@@ -174,7 +212,7 @@ def save_auth(settings: Settings, name: str, profile: dict[str, str] | None) -> 
             del profiles[name]
         else:
             validate_auth(profile)
-            profiles[name] = profile
+            profiles[name] = _absolute_auth_profile(profile, Path.cwd())
         atomic_json(settings.data_dir / "auth.json", profiles)
 
 
@@ -190,7 +228,7 @@ def load_settings(path: Path | None = None, *, data_dir: Path | None = None) -> 
         data = {}
     except (tomllib.TOMLDecodeError, UnicodeError) as error:
         raise YTPError(f"Invalid TOML in {target}: {error}") from error
-    unknown = data.keys() - {"schema_version", "engine", "download", "archive", "auth"}
+    unknown = data.keys() - {"schema_version", "network", "engine", "download", "archive", "auth"}
     if unknown:
         raise YTPError(f"Unknown configuration section: {', '.join(sorted(unknown))}")
     if data.get("schema_version", 1) != 1 or isinstance(data.get("schema_version"), bool):
@@ -208,6 +246,8 @@ def load_settings(path: Path | None = None, *, data_dir: Path | None = None) -> 
             "plugin_dirs",
         },
     )
+    network = _table(data, "network", {"system_certs"})
+    system_certs = _typed(network.get("system_certs", False), bool, "network.system_certs")
     download = _table(data, "download", {"recipe", "directory", "ffmpeg_location"})
     archive = _table(
         data, "archive", {"root", "attempt_delay", "failure_threshold", "subtitle_languages"}
@@ -253,8 +293,7 @@ def load_settings(path: Path | None = None, *, data_dir: Path | None = None) -> 
     for name, profile in auth.items():
         _validate_name(name)
         validate_auth(profile)
-        if "cookies_file" in profile:
-            profile["cookies_file"] = str(_path(profile["cookies_file"], target.parent))
+        auth[name] = _absolute_auth_profile(profile, target.parent)
     for value, label in [
         (engine.get("pin"), "engine.pin"),
         (engine.get("executable"), "engine.executable"),
@@ -293,6 +332,7 @@ def load_settings(path: Path | None = None, *, data_dir: Path | None = None) -> 
         auto_update=auto,
         update_interval=float(hours) * 3600,
         plugin_dirs=tuple(str(_path(value, target.parent)) for value in plugins),
+        system_certs=system_certs,
         recipe=recipe,
         download_dir=optional_path(download, "directory"),
         archive_root=optional_path(archive, "root"),
