@@ -18,7 +18,13 @@ from typing import Any
 
 from .common import FileLock, YTPError, redact, safe_relative, sanitize_text
 from .config import absolute_browser_spec
-from .metadata import sidecar_path, without_request_secrets, write_sidecar
+from .metadata import (
+    MetadataError,
+    MetadataIdentityError,
+    sidecar_path,
+    without_request_secrets,
+    write_sidecar,
+)
 from .network import certificate_diagnostic, is_certificate_error, system_certificate_args
 from .processes import ProcessOwner, spawn_owned
 from .sources import SECTIONS, item_from_info, normalize_source
@@ -788,6 +794,8 @@ class Runner:
         artifacts: list[dict] = []
         invalid_path = False
         sidecar_error = None
+        sidecar_problem = None
+        rejected_sidecars: list[str | None] = []
         seen: set[str] = set()
         missing_required = False
 
@@ -797,10 +805,15 @@ class Runner:
                     event["infojson_filename"] = write_sidecar(dest, event)
                 except OSError as error:
                     sidecar_error = redact(str(error))
+                except MetadataError as error:
+                    sidecar_problem = error
                 except YTPError:
                     invalid_path = True
                 except ValueError, TypeError, RecursionError:
                     malformed = True
+                else:
+                    continue
+                rejected_sidecars.append(sidecar_path(event))
 
         def artifact_path(value: object) -> Path | None:
             nonlocal invalid_path
@@ -821,12 +834,15 @@ class Runner:
 
         def add_artifact(value: object, role: str) -> None:
             path = artifact_path(value)
-            if path is None:
+            if path is None or (role == "infojson" and path in rejected_paths):
                 return
             if path.is_file() and path.stat().st_size > 0 and str(path) not in seen:
                 artifacts.append({"path": str(path), "role": role, "size": path.stat().st_size})
                 seen.add(str(path))
 
+        rejected_paths = {
+            path for value in rejected_sidecars if (path := artifact_path(value)) is not None
+        }
         for event in events["file"]:
             add_artifact(event.get("filepath"), "media")
             path = artifact_path(event.get("filepath"))
@@ -834,12 +850,16 @@ class Runner:
                 missing_required = True
         for event in events["info"] + events["file"]:
             info_path = sidecar_path(event)
+            info_file = artifact_path(info_path)
+            if info_file in rejected_paths:
+                if recipe == "metadata":
+                    missing_required = True
+                continue
             add_artifact(info_path, "infojson")
             if recipe == "metadata":
                 path = artifact_path(info_path)
                 if path is None or str(path) not in seen:
                     missing_required = True
-            info_file = artifact_path(info_path)
             if info_file is not None and info_file.name.endswith(".info.json"):
                 prefix = info_file.name.removesuffix(".info.json")
                 # Sidecars are optional companions, never the success marker for
@@ -858,7 +878,12 @@ class Runner:
         required_role = "infojson" if recipe == "metadata" else "media"
         required = any(artifact["role"] == required_role for artifact in artifacts)
         protocol_ok = not (
-            malformed or process.oversized or invalid_path or process.timed_out or sidecar_error
+            malformed
+            or process.oversized
+            or invalid_path
+            or process.timed_out
+            or sidecar_error
+            or sidecar_problem
         )
         # yt-dlp does not emit a structured event for its HTTP size policy.
         # Recognize only the exact diagnostic for an explicitly supplied option
@@ -894,6 +919,8 @@ class Runner:
                 "identity_mismatch",
                 "The engine reported conflicting media identities for one acquisition.",
             )
+        elif isinstance(sidecar_problem, MetadataIdentityError):
+            status, category, message = "failed", "identity_mismatch", str(sidecar_problem)
         elif success:
             status, category, message = (
                 ("metadata" if recipe == "metadata" else "complete"),
@@ -946,6 +973,8 @@ class Runner:
                 )
             elif sidecar_error:
                 category, message = "disk", f"Cannot save sanitized metadata: {sidecar_error}"
+            elif sidecar_problem:
+                category, message = "protocol", str(sidecar_problem)
             elif malformed or process.oversized:
                 category, message = (
                     "protocol",

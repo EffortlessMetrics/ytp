@@ -1,6 +1,6 @@
 # Publishing the alpha
 
-This procedure covers `ytpx==0.1.0a3`. The project, Python module, and installed
+This procedure covers `ytpx==0.1.0a4`. The project, Python module, and installed
 command are YTP / `ytp`; the Python distribution is `ytpx`.
 
 On December 9, 2026, PyPI rejected pending-publisher setup for `ytp` with
@@ -49,7 +49,7 @@ Do not silently switch the package name inside a publishing job.
 3. Retain the qualification limits in [verification](verification.md). Local
    integration and platform checks do not establish a complete live YouTube
    archive or qualify a user's browser-cookie profile.
-4. Create the version tag, such as `v0.1.0a3`, on the reviewed commit. Confirm the
+4. Create the version tag, such as `v0.1.0a4`, on the reviewed commit. Confirm the
    executable version and `pyproject.toml` version agree.
 5. Dispatch **Publish alpha** from that tag and supply its full reviewed commit
    SHA in `expected_sha`. The workflow rejects branches, mismatched tags, version

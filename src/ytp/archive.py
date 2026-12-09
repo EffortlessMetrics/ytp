@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .common import FileLock, YTPError, atomic_json, redact
+from .metadata import MetadataError, _validate_existing_sidecar
 
 SCHEMA_VERSION = 1
 MEDIA_EXTENSIONS = frozenset(
@@ -491,6 +492,13 @@ class Archive:
             raise ArchiveError("An archive artifact cannot replace archive state")
         return relative.as_posix()
 
+    def _belongs_to_nested_archive(self, directory: Path) -> bool:
+        return any(
+            (parent / ".ytp" / "archive.json").exists()
+            for parent in (directory, *directory.parents)
+            if parent != self.root and parent.is_relative_to(self.root)
+        )
+
     def _file_state(self, path: str) -> tuple[str, int]:
         try:
             relative = self._relative(path)
@@ -897,7 +905,10 @@ class Archive:
     def _repair_source(self, relative: str) -> Path:
         if Path(relative).parts[:1] == (".ytp",):
             raise ArchiveError("An archive artifact cannot replace archive state")
-        return self._repair_literal_path(self.root, relative)
+        source = self._repair_literal_path(self.root, relative)
+        if self._belongs_to_nested_archive(source.parent):
+            raise ArchiveError("Cannot repair an artifact owned by a nested archive")
+        return source
 
     def _repair_destination(self, repair_id: str, relative: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", repair_id):
@@ -1180,7 +1191,20 @@ class Archive:
                 dict(row)
                 for row in db.execute("SELECT * FROM artifacts ORDER BY item_key,recipe,path")
             ]
+            stored_items = (
+                {
+                    row["item_key"]: dict(row)
+                    for row in db.execute("SELECT item_key,extractor,media_id,item_json FROM media")
+                }
+                if probe
+                else {}
+            )
+        youtube_items = {
+            key for key, stored in stored_items.items() if stored["extractor"] == "youtube"
+        }
         findings = []
+        required_video: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        probed_video: dict[tuple[str, str, str], bool] = {}
         for artifact in rows:
             presence, size = self._file_state(artifact["path"])
             finding = {
@@ -1213,7 +1237,7 @@ class Archive:
                             "-v",
                             "error",
                             "-show_entries",
-                            "stream=codec_type",
+                            "stream=codec_type:stream_disposition=attached_pic",
                             "-of",
                             "json",
                             str(path),
@@ -1234,8 +1258,61 @@ class Archive:
                         finding["probe_state"] = "failed"
                     else:
                         finding["probe_state"] = "valid"
+                        probed_video[
+                            (artifact["item_key"], artifact["recipe"], artifact["path"])
+                        ] = any(
+                            stream.get("codec_type") == "video"
+                            and not stream.get("disposition", {}).get("attached_pic", 0)
+                            for stream in streams
+                        )
                 except OSError, subprocess.TimeoutExpired, ValueError:
                     finding["probe_state"] = "failed"
+            elif (
+                presence == "present"
+                and probe
+                and artifact["required"]
+                and recipe_base(artifact["recipe"]) == "metadata"
+                and artifact["role"] in {"metadata", "infojson"}
+                and artifact["path"].endswith(".info.json")
+            ):
+                stored = stored_items[artifact["item_key"]]
+                expected = json.loads(stored["item_json"])
+                expected.update(extractor_key=stored["extractor"], id=stored["media_id"])
+                try:
+                    _validate_existing_sidecar(path, expected)
+                except MetadataError, OSError:
+                    finding["probe_state"] = "failed"
+                    finding["probe_error"] = (
+                        "Required information sidecar is invalid or does not match "
+                        "the stored media identity"
+                    )
+                else:
+                    finding["probe_state"] = "valid"
+            finding["state"] = presence
+            findings.append(finding)
+            if (
+                artifact["item_key"] in youtube_items
+                and artifact["recipe"] == "original"
+                and artifact["role"] == "media"
+                and artifact["required"]
+            ):
+                required_video.setdefault((artifact["item_key"], artifact["recipe"]), []).append(
+                    finding
+                )
+        # Bare original denotes the default video request; custom format choices
+        # have their own variants. Audio copies beside a required video are fine.
+        # Missing/unreadable media already has its own failure, so do not infer
+        # absent video from a partial probe of an acquisition.
+        for acquisition, media in required_video.items():
+            observed = [probed_video.get((*acquisition, finding["path"])) for finding in media]
+            if all(has_video is False for has_video in observed):
+                for finding in media:
+                    finding["probe_state"] = "failed"
+                    finding["probe_error"] = (
+                        "Known YouTube original has no video stream across required media"
+                    )
+        for finding in findings:
+            presence = finding["state"]
             problems = []
             if presence != "present":
                 problems.append(presence)
@@ -1243,7 +1320,7 @@ class Archive:
                 problems.append("hash_mismatch")
             if finding["probe_state"] == "failed":
                 problems.append("probe_failed")
-            if presence == "present" and size != artifact["size"]:
+            if presence == "present" and finding["size"] != finding["expected_size"]:
                 problems.append("size_mismatch")
             finding["problems"] = problems
             finding["state"] = problems[0] if problems else "present"
@@ -1257,7 +1334,6 @@ class Archive:
                 )
             else:
                 finding["verification"] = "present"
-            findings.append(finding)
         if repair:
             with self.lock(), self._connection(write=True) as db:
                 for finding in findings:
@@ -1309,7 +1385,7 @@ class Archive:
     ) -> dict[str, Any]:
         """Index legacy files without moving them, optionally limited to discovered identities.
 
-        Filtered adoption leaves nested managed archives under their existing ownership.
+        Adoption leaves nested managed archives under their existing ownership.
         """
         recipe = recipe or self.manifest["recipe"]
         if not include_ledger and ledger is not None:
@@ -1338,24 +1414,18 @@ class Archive:
 
         def belongs_to_nested_archive(directory: Path) -> bool:
             if directory not in nested_archives:
-                nested_archives[directory] = any(
-                    (parent / ".ytp" / "archive.json").exists()
-                    for parent in (directory, *directory.parents)
-                    if parent != self.root and parent.is_relative_to(self.root)
-                )
+                nested_archives[directory] = self._belongs_to_nested_archive(directory)
             return nested_archives[directory]
 
         with self.lock():
             for sidecar in sorted(self.root.rglob("*.info.json")):
                 if self.meta in sidecar.parents:
                     continue
-                if eligible is not None and belongs_to_nested_archive(sidecar.parent):
+                if belongs_to_nested_archive(sidecar.parent):
                     continue
                 try:
                     relative = self._relative(sidecar)
-                    if eligible is not None and belongs_to_nested_archive(
-                        (self.root / relative).parent
-                    ):
+                    if belongs_to_nested_archive((self.root / relative).parent):
                         continue
                     if sidecar.stat().st_size > 16 * 1024 * 1024:
                         raise ValueError("Metadata sidecar is too large")
@@ -1365,11 +1435,7 @@ class Archive:
                     item = _clean_item(info)
                     if eligible is not None and item_key(item) not in eligible:
                         continue
-                    needs_video = (
-                        eligible is not None
-                        and recipe_base(recipe) == "original"
-                        and _has_video_evidence(info)
-                    )
+                    needs_video = recipe_base(recipe) == "original" and _has_video_evidence(info)
                     stem = relative.removesuffix(".info.json")
                     if sidecar.parent not in media_directories:
                         by_stem: dict[str, list[Path]] = {}
@@ -1382,12 +1448,7 @@ class Archive:
                         for path in media_directories[sidecar.parent].get(Path(stem).name, [])
                         if self._file_state(str(path))[0] == "present"
                         and not (needs_video and _has_audio_only_evidence(info, path))
-                        and (
-                            eligible is None
-                            or not belongs_to_nested_archive(
-                                (self.root / self._relative(path)).parent
-                            )
-                        )
+                        and not belongs_to_nested_archive((self.root / self._relative(path)).parent)
                     ]
                     self.record_discovery([item], complete=False, origin="adoption")
                     item["output_stem"] = stem

@@ -339,6 +339,9 @@ class EngineManager:
 
     def resolve(self, offline: bool = False) -> Engine:
         """Resolve one immutable command snapshot for the entire requested run."""
+        # A missing user plugin directory is a configuration error shared by
+        # every generation. Reinstalling or falling back cannot repair it.
+        self._plugin_args()
         if self.provider == "system":
             return self._system()
         allow_fallback = True
@@ -545,6 +548,7 @@ class EngineManager:
             raise EngineError(
                 "The system engine is externally managed; update it with its installer."
             )
+        self._plugin_args()
         self.home.mkdir(parents=True, exist_ok=True)
         with self._lock:
             state = self._state()

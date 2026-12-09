@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.0a4 (alpha)
+
+- Apply the original-video evidence and nested-archive ownership checks to
+  explicit adoption as well as automatic indexing. Known audio-only files cannot
+  complete an original-video acquisition; generic audio sources remain supported.
+- Refuse to move files owned by a nested archive during repair, including recovery
+  from an older prepared repair journal. Preserve the child archive and existing
+  parent records for inspection.
+- Let explicit probing expose historical false completion. A baseline YouTube
+  `original` needs actual video across its required media; cover art does not
+  satisfy it. Required metadata-only sidecars must match their recorded item.
+  `audit --probe --record` retains failed evidence for explicit `--repair`, while
+  preserving existing hashes, acquired sizes, and historical status. Generic
+  audio and deliberate audio variants retain their existing checks.
+- Validate existing metadata sidecars before reusing them. Reject malformed or
+  oversized JSON, missing media IDs, and conflicting identities without rewriting
+  the existing file or counting it as successful metadata acquisition. Exclude
+  rejected metadata from returned artifacts and reject nonregular files before
+  reading, including a replacement FIFO at the read boundary.
+- Reject invalid configured plugin directories before engine fallback, bootstrap,
+  update, or pin can install a generation or change engine state.
+- Refresh package resolution in the documented exact-version install and upgrade
+  command so a cached package index does not hide a newly published alpha.
+
 ## 0.1.0a3 (alpha)
 
 - Remove cookie fields and request headers recursively before writing new

@@ -5,7 +5,7 @@ selection, transfer, and post-processing. YTP owns explicit user intent, engine
 selection, persistent work state, and the evidence needed to resume or repair an
 archive.
 
-This document describes the implementation in `0.1.0a3`. The Python package is an
+This document describes the implementation in `0.1.0a4`. The Python package is an
 application; its internal classes are not a stable public Python API.
 
 ## Components and ownership
@@ -18,7 +18,7 @@ application; its internal classes are not a stable public Python API.
 | [`sources.py`](../src/ytp/sources.py) | URL normalization and explicit video, playlist, channel, or section intent. |
 | [`engine.py`](../src/ytp/engine.py), [`_update.py`](../src/ytp/_update.py) | Managed engine generations, local version policy, activation, rollback, and a bounded background updater. |
 | [`runner.py`](../src/ytp/runner.py) | The yt-dlp subprocess boundary, recipes, structured output parsing, and provisional error classification. |
-| [`metadata.py`](../src/ytp/metadata.py) | Recursive removal of request credentials before writing new managed information sidecars. |
+| [`metadata.py`](../src/ytp/metadata.py) | Recursive removal of request credentials before writing new managed information sidecars, and bounded identity validation before reusing existing sidecars. |
 | [`processes.py`](../src/ytp/processes.py), [`_supervise.py`](../src/ytp/_supervise.py), [`windows_job.py`](../src/ytp/windows_job.py) | Process ownership, inherited POSIX lock leases, cancellation, and bounded shutdown. |
 | [`service.py`](../src/ytp/service.py) | Discovery, acquisition planning, archive synchronization, retries, receipts, and stopping after shared failures. |
 | [`archive.py`](../src/ytp/archive.py) | Archive identity, SQLite state, artifact evidence, adoption, audit, exclusions, and recoverable repair. |

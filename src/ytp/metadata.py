@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
 from .common import YTPError, atomic_json, safe_relative
+
+
+class MetadataError(YTPError):
+    """An existing sidecar cannot substantiate the current acquisition."""
+
+
+class MetadataIdentityError(MetadataError):
+    """An existing sidecar describes a different item."""
+
+
+_MAX_EXISTING_SIDECAR_BYTES = 16 * 1024 * 1024
 
 # Request state is not archival metadata. Remove entire header maps because an
 # extractor can put credentials in a site-specific header, not just Authorization.
@@ -78,6 +92,60 @@ def sidecar_path(event: dict) -> str | None:
     return f"{filename}.info.json"
 
 
+def _validate_existing_sidecar(path: Path, event: dict) -> None:
+    if not path.is_file():
+        raise MetadataError("Existing information sidecar is not a regular file; preserved.")
+    # A sidecar can be replaced after the path check. On POSIX, nonblocking
+    # open prevents a replacement FIFO from waiting for a writer outside the
+    # engine deadline; the descriptor check rejects it before any read.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise MetadataError("Existing information sidecar is not a regular file; preserved.")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            content = stream.read(_MAX_EXISTING_SIDECAR_BYTES + 1)
+    finally:
+        os.close(descriptor)
+    if len(content) > _MAX_EXISTING_SIDECAR_BYTES:
+        raise MetadataError("Existing information sidecar is too large to validate; preserved.")
+    try:
+        metadata = json.loads(content)
+    except ValueError, UnicodeError, RecursionError:
+        raise MetadataError("Existing information sidecar is not valid JSON; preserved.") from None
+    if not isinstance(metadata, dict):
+        raise MetadataError("Existing information sidecar is not a JSON object; preserved.")
+
+    expected_id, recorded_id = event.get("id"), metadata.get("id")
+    if expected_id is not None and not recorded_id:
+        raise MetadataError("Existing information sidecar has no media identity; preserved.")
+
+    def extractor(info: dict) -> str:
+        return str(
+            info.get("extractor_key") or info.get("ie_key") or info.get("extractor") or ""
+        ).lower()
+
+    expected_extractor, recorded_extractor = extractor(event), extractor(metadata)
+    expected_url, recorded_url = event.get("webpage_url"), metadata.get("webpage_url")
+    if (
+        (
+            expected_id is not None
+            and recorded_id is not None
+            and str(expected_id) != str(recorded_id)
+        )
+        or (expected_extractor and recorded_extractor and expected_extractor != recorded_extractor)
+        or (
+            expected_extractor == "generic"
+            and expected_url
+            and recorded_url
+            and expected_url != recorded_url
+        )
+    ):
+        raise MetadataIdentityError(
+            "Existing information sidecar describes a different media identity; preserved."
+        )
+
+
 def write_sidecar(root: Path, event: dict) -> str | None:
     """Write sanitized metadata after the engine exits, under its destination lock.
 
@@ -103,4 +171,6 @@ def write_sidecar(root: Path, event: dict) -> str | None:
         }
         metadata.setdefault("_type", "video")
         atomic_json(path, metadata, overwrite=False)
+    else:
+        _validate_existing_sidecar(path, event)
     return str(path)
