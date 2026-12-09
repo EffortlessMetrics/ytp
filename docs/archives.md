@@ -334,9 +334,11 @@ files do not establish an original-media acquisition. `--recipe metadata` makes
 metadata-only adoption explicit.
 
 Both initial indexing and explicit `adopt` leave nested YTP archives under their
-own ownership, including files reached through an alias. An audio-only output
-cannot satisfy `original` when the sidecar identifies a known video source.
-Original audio from an audio-only source remains eligible for adoption.
+own ownership, including files reached through an alias. For a known video
+source, files identified as audio-only by their extension or sidecar fields
+cannot satisfy `original`. Adoption uses those records and file presence;
+`audit --probe` inspects the actual streams. Original audio from an audio-only
+source remains eligible for adoption.
 
 By default, adoption reads `downloaded.txt` inside the archive if present. An
 explicit `--ledger` path is relative to the working directory; a missing or
