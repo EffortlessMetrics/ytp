@@ -76,11 +76,15 @@ jobs:
             choco install ffmpeg --no-progress -y
             'C:\ProgramData\chocolatey\bin' | Out-File -FilePath $env:GITHUB_PATH -Append
           }
-      - run: uv sync --locked
+      - name: Install the development environment
+        id: development
+        run: uv sync --locked
       - name: Bootstrap the actual managed engine
         shell: bash
         run: |
           uv run --locked ytp engine install --data-dir "$RUNNER_TEMP/ytp-managed" --json
           uv run --locked ytp engine status --data-dir "$RUNNER_TEMP/ytp-managed" --offline --json
-      - run: uv run --locked pytest
+      - name: Run platform tests
+        if: ${{ !cancelled() && steps.development.outcome == 'success' }}
+        run: uv run --locked pytest
       - run: uv build

@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .common import YTPError, duplicate_lock_descriptors
+from .common import YTPError, duplicate_lock_descriptors, redact
 
 if TYPE_CHECKING:
     from .windows_job import WindowsJob
@@ -40,6 +40,7 @@ class ProcessOwner:
         self._started = False
         self._confirmed = False
         self._startup_error: str | None = None
+        self._shutdown_error: str | None = None
         self._stop_deadline: float | None = None
 
     def _read_status(self, timeout: float = 0) -> None:
@@ -66,6 +67,8 @@ class ProcessOwner:
                     self._started = True
                 if isinstance(message.get("error"), str):
                     self._startup_error = message["error"]
+                if isinstance(message.get("shutdown_error"), str):
+                    self._shutdown_error = redact(message["shutdown_error"])[:1000]
                 if "stopping" in message:
                     grace = float(message["stopping"])
                     deadline = time.monotonic() + min(3.0, max(0.0, grace)) + 5
@@ -84,17 +87,25 @@ class ProcessOwner:
             if remaining <= 0:
                 raise OSError("The writer supervisor did not initialize within five seconds")
             self._read_status(remaining)
-            if self._startup_error is not None:
-                raise OSError(f"Could not start the supervised command: {self._startup_error}")
+            if self._startup_error is not None and not self._started:
+                raise OSError(
+                    f"Could not start the supervised command: {redact(self._startup_error)[:1000]}"
+                )
             if not self._started and self.status_fd is None:
                 raise OSError("The writer supervisor did not establish process ownership")
 
     @staticmethod
-    def _unconfirmed() -> ProcessError:
+    def _unconfirmed(reason: str | None = None) -> ProcessError:
+        detail = f" Supervisor: {redact(reason)[:1000]}" if reason else ""
         return ProcessError(
             "Writer shutdown could not be confirmed. A running POSIX supervisor "
-            "retains archive and engine locks until its process group stops."
+            f"retains archive and engine locks until its process group stops.{detail}"
         )
+
+    @property
+    def diagnostic(self) -> str | None:
+        detail = self._startup_error or self._shutdown_error
+        return redact(detail)[:1000] if detail else None
 
     def poll(self) -> int | None:
         self._read_status()
@@ -102,13 +113,15 @@ class ProcessOwner:
         if result is not None and self.job is None:
             self._read_status()
             if not self._confirmed:
-                raise self._unconfirmed()
+                raise self._unconfirmed(
+                    self.diagnostic or f"Exited with status {result} before confirming cleanup"
+                )
         if (
             result is None
             and self._stop_deadline is not None
             and time.monotonic() >= self._stop_deadline
         ):
-            raise self._unconfirmed()
+            raise self._unconfirmed(self.diagnostic)
         return result
 
     def wait(self) -> int:
@@ -125,7 +138,7 @@ class ProcessOwner:
             except OSError as error:
                 # A failed handle close leaves ownership open for a retry. The
                 # caller must not treat this as an ordinary command failure.
-                raise self._unconfirmed() from error
+                raise self._unconfirmed(str(error)) from error
         if self.owner_fd is not None:
             try:
                 os.write(self.owner_fd, str(grace).encode())
@@ -146,7 +159,8 @@ class ProcessOwner:
         try:
             self.process.wait(timeout=max(0, self._stop_deadline - time.monotonic()))
         except subprocess.TimeoutExpired as error:
-            raise self._unconfirmed() from error
+            self._read_status()
+            raise self._unconfirmed(self.diagnostic) from error
         self.poll()
         if self.status_fd is not None:
             os.close(self.status_fd)
@@ -298,6 +312,9 @@ def run_capture(
                 raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
             try:
                 stdout, stderr = process.communicate(timeout=min(0.1, remaining))
+                owner.close()
+                if process.returncode == 125 and owner.diagnostic:
+                    stderr = f"{stderr}\nWriter supervisor: {owner.diagnostic}".strip()
                 return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
             except subprocess.TimeoutExpired:
                 continue

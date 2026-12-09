@@ -41,35 +41,71 @@ def _leader_exited(process: subprocess.Popen) -> bool:
     return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
 
-def _signal_group(pid: int, selected: int) -> None:
+def _signal_group(pid: int, selected: int) -> bool:
     try:
         os.killpg(pid, selected)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # Darwin filters zombies out of killpg's target list and returns EPERM
+        # for a group containing only our unreaped leader. A denied signal is
+        # not proof of exit: reap, then require ESRCH from the group probe.
+        return False
+    return True
 
 
-def _stop_group(process: subprocess.Popen, grace: float) -> int:
-    _signal_group(process.pid, signal.SIGINT)
-    deadline = time.monotonic() + grace
-    # The leader remains a zombie if it has exited. Never release its PID before
-    # the final group signal, including when only a grandchild is still writing.
-    while time.monotonic() < deadline:
-        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-    _signal_group(process.pid, signal.SIGKILL)
-    result = process.wait()
+def _wait_group_exit(process: subprocess.Popen, status_fd: int | None = None) -> int:
+    reported = False
+
+    def report(error: OSError) -> None:
+        nonlocal reported
+        if not reported and status_fd is not None:
+            _report(status_fd, {"shutdown_error": f"Confirming writer exit: {error}"[:2000]})
+            reported = True
+
+    while process.returncode is None:
+        try:
+            process.wait(timeout=0.05)
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError as error:
+            report(error)
+            time.sleep(0.05)
     while True:
         try:
             while os.waitpid(-1, os.WNOHANG)[0]:
                 pass
         except ChildProcessError:
             pass
+        except OSError as error:
+            report(error)
         try:
             os.killpg(process.pid, 0)
         except ProcessLookupError:
-            return result
-        # An uninterruptible kernel wait is not a reason to release exclusivity.
-        # The caller bounds its own wait; this guardian retains the leases.
+            return process.returncode
+        except OSError as error:
+            # EPERM can also mean a live group we could not signal. Neither
+            # that nor another observation failure permits releasing a lease.
+            report(error)
+        # No further group signals are sent after reaping the leader: its PID
+        # may now be reused. Retain leases until group disappearance is proven.
         time.sleep(0.05)
+
+
+def _stop_group(process: subprocess.Popen, grace: float, status_fd: int | None = None) -> int:
+    signaled = _signal_group(process.pid, signal.SIGINT)
+    deadline = time.monotonic() + grace
+    # The leader remains a zombie if it has exited. Never release its PID before
+    # the final group signal, including when only a grandchild is still writing.
+    while time.monotonic() < deadline:
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    signaled = _signal_group(process.pid, signal.SIGKILL) and signaled
+    if not signaled and status_fd is not None:
+        _report(
+            status_fd,
+            {"shutdown_error": "Writer group signal denied; waiting for confirmed group exit"},
+        )
+    return _wait_group_exit(process, status_fd)
 
 
 def _report(descriptor: int, message: dict) -> None:
@@ -120,7 +156,22 @@ def main() -> int:
     finally:
         if child is not None:
             _report(ready_fd, {"stopping": grace})
-            result = _stop_group(child, grace)
+            try:
+                result = _stop_group(child, grace, ready_fd)
+            except BaseException as error:
+                failed = True
+                _report(ready_fd, {"shutdown_error": f"Stopping writer group: {error}"[:2000]})
+                # A cleanup exception must not make guardian exit release live
+                # writers. Keep the leases and observe, without signaling a
+                # group whose leader may already have been reaped.
+                while True:
+                    try:
+                        result = _wait_group_exit(child, ready_fd)
+                        break
+                    except BaseException:
+                        # Even a failure in observation must keep the guardian
+                        # alive with its leases. The caller has its own bound.
+                        time.sleep(0.05)
         _report(ready_fd, {"complete": True})
         for descriptor in (owner_fd, ready_fd, *leases):
             if descriptor >= 0:

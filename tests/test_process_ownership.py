@@ -54,10 +54,11 @@ def kill_fixture_group(pid_file):
             pass
 
 
-@pytest.mark.parametrize("termination", [signal.SIGTERM, signal.SIGKILL])
+@pytest.mark.parametrize("termination_name", ["SIGTERM", "SIGKILL"])
 def test_parent_death_keeps_archive_and_destination_locked_until_writers_stop(
-    tmp_path, termination
+    tmp_path, termination_name
 ):
+    termination = getattr(signal, termination_name)
     archive = Archive.create(tmp_path / "archive", "https://youtu.be/abcdefghijk", "video")
     item = {"id": "abcdefghijk", "extractor_key": "Youtube", "title": "fixture"}
     archive.record_discovery([item], complete=True)
@@ -256,18 +257,33 @@ def test_failed_job_close_is_unconfirmed_and_can_be_retried():
     assert job.attempts == 2
 
 
-def test_stalled_guardian_reports_bounded_shutdown_and_retains_lock_lease(tmp_path):
-    # Inject a real SIGSTOP immediately after the production guardian announces
-    # shutdown. This exercises its caller's bound without needing a kernel task
-    # stuck in uninterruptible I/O, and leaves a live writer behind that lease.
+@pytest.mark.parametrize("fault", ["stop", "exception"])
+def test_stalled_guardian_reports_bounded_shutdown_and_retains_lock_lease(tmp_path, fault):
+    # Inject either SIGSTOP or an unexpected exception immediately after the
+    # production guardian announces shutdown. A live writer remains behind its
+    # lock lease while the caller must return a bounded, useful failure.
     import ytp.processes
 
     source = Path(ytp.processes.__file__).with_name("_supervise.py").read_text()
+    injection = (
+        "    os.kill(os.getpid(), signal.SIGSTOP)\n"
+        if fault == "stop"
+        else "    raise RuntimeError('fixture cleanup failure token=must-not-appear')\n"
+    )
     source = source.replace(
-        "    _signal_group(process.pid, signal.SIGINT)",
-        "    os.kill(os.getpid(), signal.SIGSTOP)\n    _signal_group(process.pid, signal.SIGINT)",
+        "    signaled = _signal_group(process.pid, signal.SIGINT)",
+        injection + "    signaled = _signal_group(process.pid, signal.SIGINT)",
         1,
     )
+    if fault == "exception":
+        source = source.replace(
+            "    reported = False\n",
+            "    if not globals().get('_fixture_observation_failed'):\n"
+            "        globals()['_fixture_observation_failed'] = True\n"
+            "        raise RuntimeError('fixture observation fallback failure')\n"
+            "    reported = False\n",
+            1,
+        )
     (tmp_path / "_supervise.py").write_text(source)
     child_pid = tmp_path / "child.pid"
     guardian_pid = tmp_path / "guardian.pid"
@@ -288,8 +304,9 @@ def test_stalled_guardian_reports_bounded_shutdown_and_retains_lock_lease(tmp_pa
                 started = time.monotonic()
                 try:
                     owner.wait()
-                except ProcessError:
+                except ProcessError as error:
                     elapsed = time.monotonic() - started
+                    diagnostic = str(error)
                 else:
                     raise AssertionError('stalled guardian reported completion')
             # The caller's FileLock is now closed; only the guardian has a lease.
@@ -302,17 +319,26 @@ def test_stalled_guardian_reports_bounded_shutdown_and_retains_lock_lease(tmp_pa
         finally:
             if process is not None:
                 os.kill(process.pid, signal.SIGCONT)
+                if {fault == "exception"!r}:
+                    # The exception path observes without re-signaling a group
+                    # whose leader may already be reaped. End our fixture.
+                    pid = int(pathlib.Path({str(child_pid)!r}).read_text())
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
                 process.wait(timeout=5)
                 owner.close()
         with FileLock(pathlib.Path({str(lock)!r})):
             pass
-        print(json.dumps({{'elapsed': elapsed}}))
+        print(json.dumps({{'elapsed': elapsed, 'diagnostic': diagnostic}}))
     """)
     try:
         result = subprocess.run(
             [sys.executable, "-c", harness], capture_output=True, text=True, timeout=15, check=True
         )
-        assert json.loads(result.stdout)["elapsed"] < 8
+        outcome = json.loads(result.stdout)
+        assert outcome["elapsed"] < 8
+        if fault == "exception":
+            assert "fixture cleanup failure" in outcome["diagnostic"]
+            assert "must-not-appear" not in outcome["diagnostic"]
         assert not is_running(int(child_pid.read_text()))
     finally:
         if guardian_pid.exists():
@@ -322,3 +348,74 @@ def test_stalled_guardian_reports_bounded_shutdown_and_retains_lock_lease(tmp_pa
                 pass
         if child_pid.exists() and is_running(int(child_pid.read_text())):
             os.killpg(os.getpgid(int(child_pid.read_text())), signal.SIGKILL)
+
+
+def test_zombie_group_permission_denial_requires_reap_then_absence(monkeypatch):
+    from ytp._supervise import _leader_exited, _stop_group
+
+    process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    real_killpg = os.killpg
+    attempts = []
+
+    def darwin_killpg(pid, selected):
+        assert pid == process.pid
+        attempts.append((selected, process.returncode))
+        if process.returncode is None:
+            # XNU excludes SZOMB members and reports EPERM for this group.
+            raise PermissionError(1, "fixture zombie-only process group")
+        return real_killpg(pid, selected)
+
+    try:
+        wait_until(lambda: _leader_exited(process))
+        monkeypatch.setattr(os, "killpg", darwin_killpg)
+        assert _stop_group(process, 0) == 0
+        assert attempts == [(signal.SIGINT, None), (signal.SIGKILL, None), (0, 0)]
+    finally:
+        process.wait(timeout=5)
+
+
+def test_group_probe_permission_denial_is_not_exit_proof(monkeypatch):
+    from ytp._supervise import _wait_group_exit
+
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait(timeout=5)
+    attempts = 0
+
+    def denied_then_absent(pid, selected):
+        nonlocal attempts
+        assert pid == process.pid
+        assert selected == 0
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError(1, "fixture group still unconfirmed")
+        if attempts == 2:
+            raise ProcessLookupError(3, "fixture group now absent")
+        raise AssertionError("group absence was not recognized")
+
+    monkeypatch.setattr(os, "killpg", denied_then_absent)
+    assert _wait_group_exit(process) == 0
+    assert attempts == 2
+
+
+def test_late_supervisor_error_survives_confirmed_cleanup(tmp_path, monkeypatch):
+    import ytp.processes
+
+    source = Path(ytp.processes.__file__).with_name("_supervise.py").read_text()
+    source = source.replace(
+        "def _leader_exited(process: subprocess.Popen) -> bool:",
+        "def _leader_exited(process: subprocess.Popen) -> bool:\n"
+        "    raise RuntimeError('fixture observation failure token=must-not-appear')",
+        1,
+    )
+    source = source.replace(
+        "    signaled = _signal_group(process.pid, signal.SIGINT)",
+        "    _report(status_fd, {'shutdown_error': 'fixture secondary cleanup note'})\n"
+        "    signaled = _signal_group(process.pid, signal.SIGINT)",
+        1,
+    )
+    (tmp_path / "_supervise.py").write_text(source)
+    monkeypatch.setattr(ytp.processes, "__file__", str(tmp_path / "processes.py"))
+    result = run_capture([sys.executable, "-c", "pass"], timeout=10)
+    assert result.returncode == 125
+    assert "fixture observation failure" in result.stderr
+    assert "must-not-appear" not in result.stderr
