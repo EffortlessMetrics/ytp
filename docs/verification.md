@@ -1,6 +1,6 @@
 # Verification
 
-YTP `0.1.0a1` is an alpha implementation. Its tests cover local behavior,
+YTP `0.1.0a2` is an alpha candidate. Its tests cover local behavior,
 failure recovery, and actual yt-dlp integration against controlled media.
 Successful local tests do not establish that a particular remote service,
 account, browser profile, or filesystem will behave identically.
@@ -33,10 +33,10 @@ checks the package metadata and source/wheel construction through
 | --- | --- |
 | Source intent | Video/playlist ambiguity, channel sections, normalization, and invalid inputs. |
 | Normal workflow | Bare URL dispatch, current-directory archives, no-source continuation, saved authentication and output options, default failure retries, and nonmutating plans. |
-| Managed engine | Activation after validation, failure preserving the current engine, immutable running commands, pins, rollback, offline behavior, and updater races. |
-| Subprocess boundary | Argument vectors, structured events, bounded output, interruption, return status, and artifact checks; native Windows Job Object tests exercise descendant cleanup and failed assignment. |
+| Managed engine | Activation after validation, immutable running commands, atomic policy/pointer changes, process death at the commit boundary, legacy migration, revision-aware fallback/update races, and nonmutating health checks. |
+| Subprocess boundary | Argument vectors, structured events, bounded output, interruption, return status, artifact checks, POSIX caller SIGTERM/SIGKILL with inherited lock leases, descendant-held pipes after leader exit, and installer/probe timeout cleanup; native Windows Job Object tests exercise descendant cleanup and failed assignment. |
 | Actual yt-dlp | Local HTTP media fixtures, acquisition and sidecars, recipes, metadata-only behavior, repeat runs, and end-to-end archive work. |
-| Durable state | Duplicate occurrences, separate acquisition variants, exclusions, interrupted attempts, filtered adoption, nested archive ownership, repair journals, changed symlink boundaries, and structured database errors. |
+| Durable state | Duplicate occurrences, separate acquisition variants, user and size-policy exclusions, ambiguous collection rejection, interrupted attempts, alias-aware adoption, explicit-ledger validation before mutation, nested archive ownership, repair journals, changed symlink boundaries, and structured database errors. |
 | Verification | Changed-size evidence, checksum baselines and mismatches, independent probe findings, and weaker checks preserving known failures. |
 | CLI and configuration | Typed TOML errors, explicit-path behavior, nested command flags, read-only commands, JSON/progress separation, authentication references, and dependency diagnostics. |
 
@@ -84,6 +84,10 @@ does not substitute for native execution. Platform jobs also do not establish
 that every browser-cookie backend, removable drive, network share, or console
 host has been exercised.
 
+Verify runs the native platform matrix on pull requests as well as main. The
+manual publication workflow reuses Verify on the selected version tag, then
+publishes only after those checks and the configured release environment pass.
+
 Live YouTube discovery and acquisition, account-specific access, and
 browser-cookie extraction require their own qualification. Record those as
 pending unless the exact workflow has been run and its result retained. Native
@@ -98,13 +102,14 @@ Before publishing a package release:
    current CI results for supported platforms.
 2. Build distributions and smoke-test the installed wheel's `ytp` entry point
    outside the source tree.
-3. Select the release distribution name and confirm publishing ownership.
-   `effortless-ytp` is a temporary development name in this source tree, not a
-   finalized PyPI release name. The installed command is `ytp` independently of
-   that choice. A missing project page does not establish that a name is
-   registerable; see [PyPI's naming guidance](https://docs.pypi.org/project-management/choosing-a-name/).
+3. Confirm publishing ownership for the candidate distribution name `ytp`.
+   `ytpx` is the fallback if actual registration rejects it; the command remains
+   `ytp`. A missing project page does not establish that a name is registerable;
+   see [PyPI's naming guidance](https://docs.pypi.org/project-management/choosing-a-name/).
 4. Keep the README's implemented behavior and qualification claims consistent
    with the candidate and its evidence.
 
-There is no automatic PyPI publication step. A source contribution, successful
-CI run, or GitHub release does not by itself publish a package to PyPI.
+There is no automatic PyPI publication trigger. A source contribution, successful
+CI run, or GitHub release does not by itself publish a package. The explicit
+tag, reviewed-SHA, and publisher setup are documented in
+[publishing the alpha](releases.md).

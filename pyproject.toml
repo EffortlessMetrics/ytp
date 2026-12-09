@@ -3,8 +3,8 @@ requires = ["uv_build>=0.13.9,<0.14"]
 build-backend = "uv_build"
 
 [project]
-name = "effortless-ytp"
-version = "0.1.0a1"
+name = "ytp"
+version = "0.1.0a2"
 description = "A practical manager for yt-dlp downloads, engines, and resumable archives"
 readme = "README.md"
 requires-python = ">=3.15"

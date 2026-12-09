@@ -285,7 +285,7 @@ def test_diagnostics_redact_query_and_remove_terminal_controls(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX group check; Windows needs native qualification")
-def test_timeout_kills_descendant_even_if_leader_exits_first(tmp_path):
+def test_leader_exit_kills_descendant_before_execution_timeout(tmp_path):
     pid_file = tmp_path / "child.pid"
     child_program = (
         "import signal,time,os,pathlib; "
@@ -301,10 +301,11 @@ def test_timeout_kills_descendant_even_if_leader_exits_first(tmp_path):
     """,
     )
     started = time.monotonic()
-    result = runner.download("https://example.test/clip.mp4", tmp_path, timeout=0.5)
+    result = runner.download("https://example.test/clip.mp4", tmp_path, timeout=10)
     assert time.monotonic() - started < 8
     assert result["status"] == "failed"
-    assert result["error_category"] == "network"
+    # Ownership cleanup now happens on leader exit, before the execution limit.
+    assert result["error_category"] != "network"
     child_pid = int(pid_file.read_text())
     # A reparented process may briefly be a zombie; it cannot keep writing media.
     stat = Path(f"/proc/{child_pid}/stat")

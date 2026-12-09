@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from functools import cache
 from typing import Any
 
 CREATE_SUSPENDED = 0x00000004
 _KILL_ON_JOB_CLOSE = 0x00002000
 _EXTENDED_LIMIT_INFORMATION = 9
+_BASIC_ACCOUNTING_INFORMATION = 1
 _PROCESS_TERMINATE = 0x0001
 _PROCESS_SET_QUOTA = 0x0100
 _THREAD_SUSPEND_RESUME = 0x0002
@@ -87,6 +89,20 @@ class _ThreadEntry(ctypes.Structure):
     ]
 
 
+class _BasicAccounting(ctypes.Structure):
+    _layout_ = "ms"
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", _DWORD),
+        ("TotalProcesses", _DWORD),
+        ("ActiveProcesses", _DWORD),
+        ("TotalTerminatedProcesses", _DWORD),
+    ]
+
+
 @cache
 def _api() -> Any:
     if os.name != "nt":
@@ -96,6 +112,11 @@ def _api() -> Any:
         "CreateJobObjectW": ([ctypes.c_void_p, ctypes.c_wchar_p], _HANDLE),
         "SetInformationJobObject": ([_HANDLE, ctypes.c_int, ctypes.c_void_p, _DWORD], _BOOL),
         "AssignProcessToJobObject": ([_HANDLE, _HANDLE], _BOOL),
+        "TerminateJobObject": ([_HANDLE, _DWORD], _BOOL),
+        "QueryInformationJobObject": (
+            [_HANDLE, ctypes.c_int, ctypes.c_void_p, _DWORD, ctypes.POINTER(_DWORD)],
+            _BOOL,
+        ),
         "OpenProcess": ([_DWORD, _BOOL, _DWORD], _HANDLE),
         "CloseHandle": ([_HANDLE], _BOOL),
         "CreateToolhelp32Snapshot": ([_DWORD, _DWORD], _HANDLE),
@@ -197,6 +218,27 @@ class WindowsJob:
     def close(self) -> None:
         if self._handle is None:
             return
+        # Closing the final handle requests termination but does not wait for
+        # every descendant to stop. Keep ownership until accounting confirms
+        # zero active processes, then let the caller release its file locks.
+        if not self._kernel.TerminateJobObject(self._handle, 1):
+            raise _error("Cannot terminate the Windows download job")
+        deadline = time.monotonic() + 5
+        while True:
+            accounting = _BasicAccounting()
+            if not self._kernel.QueryInformationJobObject(
+                self._handle,
+                _BASIC_ACCOUNTING_INFORMATION,
+                ctypes.byref(accounting),
+                ctypes.sizeof(accounting),
+                None,
+            ):
+                raise _error("Cannot check the Windows download job")
+            if not accounting.ActiveProcesses:
+                break
+            if time.monotonic() >= deadline:
+                raise OSError("Cannot confirm that Windows download descendants stopped")
+            time.sleep(0.02)
         if not self._kernel.CloseHandle(self._handle):
             raise _error("Cannot close the Windows download job")
         self._handle = None

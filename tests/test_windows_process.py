@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -40,7 +41,10 @@ def _parent_program(pid_file, *, stay_alive: bool = False) -> str:
     child = textwrap.dedent(f"""
         import os,pathlib,signal,time
         signal.signal(signal.SIGBREAK, signal.SIG_IGN)
-        pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))
+        record = pathlib.Path({str(pid_file)!r})
+        pending = record.with_suffix('.pending')
+        pending.write_text(str(os.getpid()))
+        pending.replace(record)
         time.sleep(30)
     """)
     return textwrap.dedent(f"""
@@ -132,6 +136,51 @@ def test_raw_completion_also_closes_descendant_job(tmp_path):
     pid_file = tmp_path / "child.pid"
     assert run_raw([sys.executable, "-c", _parent_program(pid_file)]) == 0
     _assert_process_exited(int(pid_file.read_text()))
+
+
+def test_parent_death_closes_the_only_job_handle_and_stops_descendants(tmp_path):
+    child_pid = tmp_path / "child.pid"
+    engine_pid = tmp_path / "engine.pid"
+    harness = textwrap.dedent(f"""
+        import pathlib,sys
+        from ytp.runner import _spawn_process
+        process, owner = _spawn_process(
+            [sys.executable, '-c', {_parent_program(child_pid, stay_alive=True)!r}], {{}})
+        record = pathlib.Path({str(engine_pid)!r})
+        pending = record.with_suffix('.pending')
+        pending.write_text(str(process.pid))
+        pending.replace(record)
+        owner.wait()
+    """)
+    parent = subprocess.Popen(
+        [sys.executable, "-c", harness],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        records = (engine_pid, child_pid)
+        while (
+            not all(path.is_file() and path.read_text().strip().isdecimal() for path in records)
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        assert all(path.is_file() and path.read_text().strip().isdecimal() for path in records)
+        parent.kill()
+        parent.wait(timeout=5)
+        _assert_process_exited(int(engine_pid.read_text()))
+        _assert_process_exited(int(child_pid.read_text()))
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        for pid_file in (engine_pid, child_pid):
+            if pid_file.is_file():
+                try:
+                    os.kill(int(pid_file.read_text()), signal.SIGTERM)
+                except OSError:
+                    pass
 
 
 def test_failed_job_assignment_never_executes_the_suspended_child(tmp_path, monkeypatch):

@@ -1,0 +1,80 @@
+name: Publish alpha
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full reviewed commit SHA of the selected version tag
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.13'
+      - run: uv sync --locked
+      - name: Require the reviewed version tag
+        env:
+          RELEASE_REF_TYPE: ${{ github.ref_type }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          uv run --locked python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          from ytp import __version__
+
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          if os.environ["RELEASE_REF_TYPE"] != "tag":
+              raise SystemExit("Dispatch this workflow from the reviewed version tag.")
+          if os.environ["RELEASE_SHA"] != os.environ["EXPECTED_SHA"]:
+              raise SystemExit("The selected tag does not match the reviewed commit SHA.")
+          if os.environ["RELEASE_REF_NAME"] != f"v{project['version']}":
+              raise SystemExit("The tag does not match the distribution version.")
+          if project["version"] != __version__:
+              raise SystemExit("The distribution and executable versions disagree.")
+          if project["name"] not in {"ytp", "ytpx"}:
+              raise SystemExit("The release distribution name has not been selected.")
+          PY
+      - run: uv build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: distributions-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+
+  verify:
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: distributions-${{ github.sha }}
+          path: dist
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.13'
+      - run: uv publish --trusted-publishing always dist/*

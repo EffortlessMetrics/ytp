@@ -5,7 +5,7 @@ selection, transfer, and post-processing. YTP owns explicit user intent, engine
 selection, persistent work state, and the evidence needed to resume or repair an
 archive.
 
-This document describes the implementation in `0.1.0a1`. The Python package is an
+This document describes the implementation in `0.1.0a2`. The Python package is an
 application; its internal classes are not a stable public Python API.
 
 ## Components and ownership
@@ -16,7 +16,8 @@ application; its internal classes are not a stable public Python API.
 | [`config.py`](../src/ytp/config.py) | Typed TOML validation, application paths, and named authentication references. |
 | [`sources.py`](../src/ytp/sources.py) | URL normalization and explicit video, playlist, channel, or section intent. |
 | [`engine.py`](../src/ytp/engine.py), [`_update.py`](../src/ytp/_update.py) | Managed engine generations, local version policy, activation, rollback, and a bounded background updater. |
-| [`runner.py`](../src/ytp/runner.py), [`windows_job.py`](../src/ytp/windows_job.py) | The yt-dlp subprocess boundary, recipes, structured output parsing, cancellation, and provisional error classification. |
+| [`runner.py`](../src/ytp/runner.py) | The yt-dlp subprocess boundary, recipes, structured output parsing, and provisional error classification. |
+| [`processes.py`](../src/ytp/processes.py), [`_supervise.py`](../src/ytp/_supervise.py), [`windows_job.py`](../src/ytp/windows_job.py) | Process ownership, inherited POSIX lock leases, cancellation, and bounded shutdown. |
 | [`service.py`](../src/ytp/service.py) | Discovery, acquisition planning, archive synchronization, retries, receipts, and stopping after shared failures. |
 | [`archive.py`](../src/ytp/archive.py) | Archive identity, SQLite state, artifact evidence, adoption, audit, exclusions, and recoverable repair. |
 | [`dependencies.py`](../src/ytp/dependencies.py) | Local FFmpeg and ffprobe resolution and bounded version checks. |
@@ -58,13 +59,26 @@ provides direct argument forwarding when the caller needs the wider yt-dlp CLI.
 Explicit native configuration files are supported there; ambient yt-dlp
 configuration does not silently change a managed job.
 
-On POSIX systems, a download runs in its own process group so cancellation can
-stop the downloader and its subprocesses together. On Windows, the process
-starts suspended, joins a private Job Object, and then resumes. Closing that job
-terminates its descendants even if the original process has already exited.
-If ownership cannot be established, the suspended child is terminated before it
-executes. Output draining has a bounded shutdown path. Raw execution uses the
-same process ownership.
+On POSIX systems, a private supervisor inherits copies of the caller's held
+archive, destination, and engine lock descriptors before starting an external
+command in its own process group. Only the caller owns the write end of a
+lifetime pipe. If the caller dies, including by SIGKILL, the supervisor stops the
+group before closing its lock leases. A second cooperating writer cannot start
+while that group is still writing. The supervisor also stops descendants when
+their original command exits, so inherited output pipes cannot leave an
+otherwise finished command waiting indefinitely.
+
+On Windows, the process starts suspended, joins a private Job Object, and then
+resumes. Closing that job terminates its descendants even if the original
+process has already exited. If ownership cannot be established, the suspended
+child is terminated before it executes. Downloads, raw execution, managed
+installation, and version probes share the process-ownership implementation.
+
+POSIX process groups contain ordinary subprocesses; they do not sandbox code
+that deliberately detaches with a new session. Separately killing the supervisor
+is outside the parent-death guarantee. If a kernel wait prevents a process from
+stopping, the caller reports a bounded shutdown error while the supervisor keeps
+its lock leases. Releasing exclusivity is conditional on the writer stopping.
 
 ## Engine generations
 
@@ -93,9 +107,27 @@ local startup failure; an extractor or network failure does not trigger a
 speculative version change. A background worker checks policy and generation
 state before activation so it cannot overwrite a newer manual decision.
 
+Engine state schema 2 commits explicit policy overrides, current and previous
+generation pointers, and a monotonic decision revision in one atomic JSON
+replacement. An interrupted pin or rollback therefore leaves the complete old
+or new decision. Fallback and background activation compare the revision and
+effective policy as well as both pointers. This catches an intervening manual
+change even when the selected generation ends up unchanged. Diagnostic writes
+preserve that revision, so a timestamp or update error cannot suppress a valid
+fallback. Background errors are recorded only if the observed decision still
+matches.
+
+Legacy schema-1 state and its separate policy file are imported on the first
+successful mutation. Read-only commands do not migrate them. Only explicit CLI
+policy choices are persisted as overrides; installing an engine does not turn
+current TOML defaults into permanent policy. Doctor probes the selected engine
+without fallback, installation, state migration, or network access.
+
 Qualified generations are retained. There is no automatic garbage collector
 that could remove an environment still used by another process. Unpublished,
-unfinished candidates from a failed installation can be removed safely.
+unfinished candidates from a failed installation are removed only after owned
+subprocess shutdown is confirmed. An unconfirmed shutdown retains the candidate;
+on POSIX, its supervisor also retains the relevant lock leases until writers stop.
 
 The system provider resolves an externally installed yt-dlp executable. YTP
 does not update or replace that installation. FFmpeg remains an external tool
@@ -142,6 +174,20 @@ Live, upcoming, and still-processing media are deferred. Bot challenges, rate
 limits, and disk failures stop further related work. Repeated transient failures
 also stop a run at the configured threshold. The application does not switch
 accounts, rotate proxies, or acquire new credentials automatically.
+
+An explicit size limit can exclude an otherwise valid item. A recognized yt-dlp
+HTTP size-limit diagnostic, with a clean process exit and no completed media,
+is stored as `policy_excluded` with its reason and counted separately from
+acquired, deferred, or failed work. Unrecognized or inconsistent outcomes remain
+failures. An exclusion does not advance or reset the failure circuit and is not
+retried under the unchanged variant. Changed size options create a different
+variant through the existing option fingerprint.
+
+Persistent collection archives currently require YouTube. A generic single-item
+URL remains supported, while ambiguous shared collection locators are rejected
+before managed acquisition. Each download additionally guards against a locator
+expanding into a playlist and validates the complete set of completion-event
+identities rather than accepting the first matching item.
 
 ## Storage and recovery
 
