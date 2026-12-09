@@ -664,6 +664,7 @@ class EngineManager:
 
         try:
             result = self.status()
+            self._plugin_args()
             if self.provider == "managed":
                 generation = result.get("current")
                 if not generation:

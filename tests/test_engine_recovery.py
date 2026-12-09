@@ -62,16 +62,21 @@ def test_invalid_plugin_directory_fails_before_installation_or_state_changes(
     assert after == before
     # Passive inventory remains available to diagnose and correct the setting.
     assert manager.status()["provider"] == "managed"
+
+    def unexpected_probe(*_args, **_kwargs):
+        pytest.fail("Invalid plugin configuration must not start an engine probe")
+
+    monkeypatch.setattr("ytp.engine._run", unexpected_probe)
+    health = manager.health()["health"]
+    assert health["status"] == "broken"
+    assert health["error"].startswith("Configured plugin directory does not exist:")
+    assert {
+        path.relative_to(home): path.read_bytes() for path in home.rglob("*") if path.is_file()
+    } == before
     if operation == "bootstrap":
         assert not home.exists()
     else:
         assert manager.status()["current"] == generation
-        health = manager.health()["health"]
-        assert health["status"] == "broken"
-        assert health["error"].startswith("Configured plugin directory does not exist:")
-        assert {
-            path.relative_to(home): path.read_bytes() for path in home.rglob("*") if path.is_file()
-        } == before
 
 
 @pytest.mark.integration
