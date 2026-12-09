@@ -141,7 +141,10 @@ def descendant_program(pid_file, *, keep_leader):
     child = textwrap.dedent(f"""
         import os,pathlib,signal,time
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))
+        record = pathlib.Path({str(pid_file)!r})
+        pending = record.with_suffix('.pending')
+        pending.write_text(str(os.getpid()))
+        pending.replace(record)
         time.sleep(30)
     """)
     return textwrap.dedent(f"""
@@ -316,6 +319,16 @@ def test_stalled_guardian_reports_bounded_shutdown_and_retains_lock_lease(tmp_pa
             except LockError:
                 pass
             os.kill(int(pathlib.Path({str(child_pid)!r}).read_text()), 0)
+            descriptor = owner.status_fd
+            assert descriptor is not None
+            owner.dispose()
+            assert owner.owner_fd is None and owner.status_fd is None
+            try:
+                os.fstat(descriptor)
+            except OSError:
+                pass
+            else:
+                raise AssertionError('abandoned status descriptor stayed open')
         finally:
             if process is not None:
                 os.kill(process.pid, signal.SIGCONT)
@@ -325,7 +338,7 @@ def test_stalled_guardian_reports_bounded_shutdown_and_retains_lock_lease(tmp_pa
                     pid = int(pathlib.Path({str(child_pid)!r}).read_text())
                     os.killpg(os.getpgid(pid), signal.SIGKILL)
                 process.wait(timeout=5)
-                owner.close()
+                owner.dispose()
         with FileLock(pathlib.Path({str(lock)!r})):
             pass
         print(json.dumps({{'elapsed': elapsed, 'diagnostic': diagnostic}}))
@@ -419,3 +432,224 @@ def test_late_supervisor_error_survives_confirmed_cleanup(tmp_path, monkeypatch)
     assert result.returncode == 125
     assert "fixture observation failure" in result.stderr
     assert "must-not-appear" not in result.stderr
+
+
+def test_owned_capture_and_guardian_support_descriptors_above_select_limit(tmp_path):
+    import resource
+
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 1200:
+        pytest.skip("The host hard limit cannot exercise descriptors above FD_SETSIZE")
+    harness = textwrap.dedent(f"""
+        import os,resource,sys
+        from pathlib import Path
+        from ytp.common import FileLock
+        from ytp.processes import run_capture
+        soft,hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = 2048 if hard == resource.RLIM_INFINITY else min(hard, 2048)
+        if soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        held = []
+        try:
+            while not held or held[-1] < 1100:
+                held.append(os.open(os.devnull, os.O_RDONLY))
+            with FileLock(Path({str(tmp_path / "lock")!r})):
+                result = run_capture([sys.executable, '-c', 'print(42)'], timeout=10)
+                assert result.returncode == 0, result
+                assert result.stdout == '42\\n', result
+        finally:
+            for descriptor in held:
+                os.close(descriptor)
+    """)
+    subprocess.run([sys.executable, "-c", harness], capture_output=True, timeout=15, check=True)
+
+
+def test_delayed_capture_does_not_recopy_accumulated_output_on_each_poll(monkeypatch):
+    copied_on_timeout = 0
+    original_init = subprocess.TimeoutExpired.__init__
+
+    def count_copies(self, cmd, timeout, output=None, stderr=None):
+        nonlocal copied_on_timeout
+        copied_on_timeout += len(output or b"") + len(stderr or b"")
+        original_init(self, cmd, timeout, output=output, stderr=stderr)
+
+    monkeypatch.setattr(subprocess.TimeoutExpired, "__init__", count_copies)
+    blocks = 48
+    stdout_size = blocks * 262144
+    stderr_size = blocks * 131072
+    command = textwrap.dedent(f"""
+        import sys,time
+        for _ in range({blocks}):
+            sys.stdout.buffer.write(b'o' * 262144)
+            sys.stdout.buffer.flush()
+            sys.stderr.buffer.write(b'e' * 131072)
+            sys.stderr.buffer.flush()
+            time.sleep(0.02)
+    """)
+    result = run_capture([sys.executable, "-c", command], timeout=10)
+    assert result.returncode == 0
+    assert len(result.stdout) == stdout_size and result.stdout.count("o") == stdout_size
+    assert len(result.stderr) == stderr_size and result.stderr.count("e") == stderr_size
+    # The previous 100ms communicate loop reconstructed all output at each
+    # timeout, copying this delayed stream several times over before returning.
+    assert copied_on_timeout <= stdout_size + stderr_size
+
+
+@pytest.mark.parametrize("operation", ["capture", "runner", "startup"])
+def test_terminal_abandonment_disposes_ipc_and_eventually_closes_streams(tmp_path, operation):
+    import ytp.processes
+
+    source = Path(ytp.processes.__file__).with_name("_supervise.py").read_text()
+    source = source.replace(
+        "    signaled = _signal_group(process.pid, signal.SIGINT)",
+        "    os.kill(os.getpid(), signal.SIGSTOP)\n"
+        "    signaled = _signal_group(process.pid, signal.SIGINT)",
+        1,
+    )
+    (tmp_path / "_supervise.py").write_text(source)
+    child_pid = tmp_path / "child.pid"
+    guardian_pid = tmp_path / "guardian.pid"
+    lock = tmp_path / "lock"
+    command = descendant_program(child_pid, keep_leader=False)
+    harness = textwrap.dedent(f"""
+        import os,pathlib,signal,sys,time
+        import ytp.processes as processes
+        from ytp.common import FileLock, LockError
+        from ytp.processes import ProcessError
+        from ytp.runner import Runner
+        processes.__file__ = {str(tmp_path / "processes.py")!r}
+        owners = []
+        original_started = processes.ProcessOwner.wait_started
+        def record_started(owner):
+            original_started(owner)
+            owners.append((owner, owner.status_fd, owner.owner_fd))
+            pathlib.Path({str(guardian_pid)!r}).write_text(str(owner.process.pid))
+            if {operation == "startup"!r}:
+                raise OSError('fixture refused after ownership startup')
+        processes.ProcessOwner.wait_started = record_started
+        try:
+            with FileLock(pathlib.Path({str(lock)!r})):
+                started = time.monotonic()
+                try:
+                    command = [sys.executable, '-c', {command!r}]
+                    if {operation == "runner"!r}:
+                        Runner(command)._run([], on_stdout=lambda _: None)
+                    else:
+                        processes.run_capture(command, timeout=20)
+                except ProcessError:
+                    assert time.monotonic() - started < 8
+                else:
+                    raise AssertionError('abandoned cleanup reported success')
+            owner, status_fd, lifetime_fd = owners[0]
+            assert owner.status_fd is None and owner.owner_fd is None
+            for descriptor in (status_fd, lifetime_fd):
+                try:
+                    os.fstat(descriptor)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError('abandoned IPC descriptor stayed open')
+            try:
+                with FileLock(pathlib.Path({str(lock)!r})):
+                    raise AssertionError('abandonment released the guardian lease')
+            except LockError:
+                pass
+            os.kill(int(pathlib.Path({str(child_pid)!r}).read_text()), 0)
+        finally:
+            if owners:
+                owner = owners[0][0]
+                os.kill(owner.process.pid, signal.SIGCONT)
+                owner.process.wait(timeout=5)
+                deadline = time.monotonic() + 5
+                pipes = (owner.process.stdout, owner.process.stderr)
+                while not all(pipe.closed for pipe in pipes) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert all(pipe.closed for pipe in pipes)
+                owner.dispose()
+        with FileLock(pathlib.Path({str(lock)!r})):
+            pass
+    """)
+    try:
+        subprocess.run(
+            [sys.executable, "-c", harness], capture_output=True, text=True, timeout=15, check=True
+        )
+        assert not is_running(int(child_pid.read_text()))
+    finally:
+        if guardian_pid.exists():
+            try:
+                os.kill(int(guardian_pid.read_text()), signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        if child_pid.exists() and is_running(int(child_pid.read_text())):
+            os.killpg(os.getpgid(int(child_pid.read_text())), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("failed_reader", [1, 2])
+def test_reader_start_failure_stops_owned_writers_and_closes_unclaimed_pipes(
+    tmp_path, failed_reader
+):
+    child_pid = tmp_path / "child.pid"
+    lock = tmp_path / "lock"
+    command = descendant_program(child_pid, keep_leader=True)
+    harness = textwrap.dedent(f"""
+        import pathlib,sys,threading,time
+        import ytp.runner as runner
+        from ytp.common import FileLock, LockError
+        owners = []
+        started_readers = []
+        original_spawn = runner._spawn_process
+        def record_spawn(*args, **kwargs):
+            process, owner = original_spawn(*args, **kwargs)
+            owners.append(owner)
+            return process, owner
+        runner._spawn_process = record_spawn
+        original_start = threading.Thread.start
+        attempts = 0
+        def fail_reader_start(thread):
+            global attempts
+            attempts += 1
+            if attempts == {failed_reader}:
+                deadline = time.monotonic() + 5
+                while not pathlib.Path({str(child_pid)!r}).exists():
+                    if time.monotonic() >= deadline:
+                        raise AssertionError('fixture child never started')
+                    time.sleep(0.01)
+                raise RuntimeError('fixture reader creation failure')
+            original_start(thread)
+            started_readers.append(thread)
+        threading.Thread.start = fail_reader_start
+        try:
+            with FileLock(pathlib.Path({str(lock)!r})):
+                try:
+                    runner.Runner([sys.executable, '-c', {command!r}])._run(
+                        [], on_stdout=lambda _: None)
+                except runner.RunnerError as error:
+                    assert 'fixture reader creation failure' in str(error), error
+                else:
+                    raise AssertionError('reader startup failure reported success')
+                owner = owners[0]
+                assert owner.process.poll() is not None
+                assert owner.status_fd is None and owner.owner_fd is None
+                assert owner.process.stdout.closed and owner.process.stderr.closed
+                assert len(started_readers) == {failed_reader - 1}
+                assert not any(thread.is_alive() for thread in started_readers)
+                try:
+                    with FileLock(pathlib.Path({str(lock)!r})):
+                        raise AssertionError('cleanup dropped the caller lock')
+                except LockError:
+                    pass
+            with FileLock(pathlib.Path({str(lock)!r})):
+                pass
+        finally:
+            if owners:
+                owners[0].stop(grace=0)
+                owners[0].dispose()
+    """)
+    try:
+        subprocess.run(
+            [sys.executable, "-c", harness], capture_output=True, text=True, timeout=12, check=True
+        )
+        assert not is_running(int(child_pid.read_text()))
+    finally:
+        if child_pid.exists() and is_running(int(child_pid.read_text())):
+            os.killpg(os.getpgid(int(child_pid.read_text())), signal.SIGKILL)

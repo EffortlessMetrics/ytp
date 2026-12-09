@@ -12,7 +12,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import select
+import selectors
 import signal
 import subprocess
 import sys
@@ -131,25 +131,27 @@ def main() -> int:
     failed = False
     try:
         _subreaper()
-        if _STOP or select.select([owner_fd], [], [], 0)[0]:
-            # Either EOF or a cancellation request already arrived. Do not
-            # start a writer after the caller has abandoned startup.
-            return 125
-        child = subprocess.Popen(command, start_new_session=True, close_fds=True)
-        _report(ready_fd, {"pid": child.pid})
-        while not _STOP:
-            if _leader_exited(child):
-                # A completed command has no further work for its descendants.
-                grace = 0
-                break
-            if select.select([owner_fd], [], [], 0.05)[0]:
-                request = os.read(owner_fd, 64)
-                if request:
-                    try:
-                        grace = min(3.0, max(0.0, float(request)))
-                    except ValueError:
-                        pass
-                break
+        with selectors.DefaultSelector() as lifetime:
+            lifetime.register(owner_fd, selectors.EVENT_READ)
+            if _STOP or lifetime.select(0):
+                # Either EOF or a cancellation request already arrived. Do not
+                # start a writer after the caller has abandoned startup.
+                return 125
+            child = subprocess.Popen(command, start_new_session=True, close_fds=True)
+            _report(ready_fd, {"pid": child.pid})
+            while not _STOP:
+                if _leader_exited(child):
+                    # A completed command has no further work for its descendants.
+                    grace = 0
+                    break
+                if lifetime.select(0.05):
+                    request = os.read(owner_fd, 64)
+                    if request:
+                        try:
+                            grace = min(3.0, max(0.0, float(request)))
+                        except ValueError:
+                            pass
+                    break
     except BaseException as error:
         failed = True
         _report(ready_fd, {"error": str(error)[:2000]})

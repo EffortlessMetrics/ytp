@@ -50,7 +50,7 @@ class EngineError(YTPError):
 
 
 class _EngineProcessError(EngineError):
-    """Shutdown has not yet proved that an installer's writers stopped."""
+    """Shutdown has not yet proved that an engine command's writers stopped."""
 
 
 @dataclass(frozen=True)
@@ -160,11 +160,18 @@ class EngineManager:
             state = read_json(self.state_path, {})
         except (OSError, ValueError, YTPError) as exc:
             raise EngineError(f"Cannot read engine state: {_safe_error(exc)}") from exc
-        if not isinstance(state, dict) or state.get("schema", 1) not in {1, _STATE_SCHEMA}:
+        if not isinstance(state, dict):
+            raise EngineError("Unsupported engine state schema; update YTP before using it.")
+        schema = state.get("schema", 1)
+        if (
+            not isinstance(schema, int)
+            or isinstance(schema, bool)
+            or schema not in {1, _STATE_SCHEMA}
+        ):
             raise EngineError("Unsupported engine state schema; update YTP before using it.")
         if not isinstance(state.get("checked_at", 0), (int, float)):
             raise EngineError("Invalid update timestamp in engine state.")
-        if state.get("schema", 1) == 1:
+        if schema == 1:
             try:
                 legacy = read_json(self.home / "policy.json", None)
             except (OSError, YTPError) as exc:
@@ -182,7 +189,7 @@ class EngineManager:
         else:
             policy = state.get("policy")
             revision = state.get("revision")
-            if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+            if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
                 raise EngineError("Invalid engine state revision.")
         channel, pin = self._effective_policy(policy)
         return {**state, "policy": policy, "revision": revision, "channel": channel, "pin": pin}
@@ -201,17 +208,19 @@ class EngineManager:
     def _apply_policy(self, state: dict[str, Any]) -> None:
         self.channel, self.pin = self._effective_policy(state["policy"])
 
-    def _write_state(self, state: dict[str, Any]) -> None:
+    def _write_state(self, state: dict[str, Any], *, decision: bool = True) -> None:
         """Commit policy and generation selection at one replacement boundary.
 
         Callers hold the engine lock and pass the state they just read. A failed
         write never changes the manager's in-memory policy before persistence.
+        Only a policy/selection action advances the decision revision. Diagnostic
+        writes retain it, including revision zero when importing legacy state.
         """
         channel, pin = self._effective_policy(state["policy"])
         committed = {
             **state,
             "schema": _STATE_SCHEMA,
-            "revision": state.get("revision", 0) + 1,
+            "revision": state.get("revision", 0) + int(decision),
             "channel": channel,
             "pin": pin,
         }
@@ -343,6 +352,10 @@ class EngineManager:
                     failure = EngineError(
                         f"Installed engine does not match configured pin {self.pin}."
                     )
+                except _EngineProcessError:
+                    # Another engine must not start while this probe's writers
+                    # may still be running, even if an older engine is usable.
+                    raise
                 except EngineError as exc:
                     failure = exc
                     # Only a local startup failure permits fallback. Recheck the
@@ -372,6 +385,8 @@ class EngineManager:
                                 )
                                 self._write_state(current_state)
                             return restored
+                        except _EngineProcessError:
+                            raise
                         except (EngineError, LockError, OSError) as fallback_error:
                             failure = EngineError(_safe_error(fallback_error))
             if offline:
@@ -563,7 +578,9 @@ class EngineManager:
                     observed = self._state()
                     self._apply_policy(observed)
                     observed.update(checked_at=time.time(), last_error=_safe_error(exc))
-                    self._write_state(observed)
+                    self._write_state(observed, decision=False)
+                if isinstance(exc, _EngineProcessError):
+                    raise
                 raise EngineError(_safe_error(exc)) from exc
             finally:
                 self._deadline = None
@@ -704,9 +721,9 @@ class EngineManager:
                 return
             if time.time() - state.get("checked_at", 0) < self.update_interval:
                 return
+            channel = self.channel
+            decision = self._decision(state)
             try:
-                channel = self.channel
-                decision = self._decision(state)
                 latest = self._latest_version()
                 current = state.get("current")
                 if current and Version(self._manifest(current)["version"]) == Version(latest):
@@ -715,21 +732,27 @@ class EngineManager:
                         if self._decision(state) != decision:
                             return
                         state.update(checked_at=time.time(), last_error=None)
-                        self._write_state(state)
+                        self._write_state(state, decision=False)
                     return
+            except (EngineError, OSError, ValueError, LockError) as exc:
+                # A completed check belongs only to the decision it observed.
+                # An old failure must not throttle a later channel/pin choice.
+                with FileLock(self.home / "engine.lock", timeout=0):
+                    state = self._state()
+                    if self._decision(state) != decision:
+                        return
+                    state.update(checked_at=time.time(), last_error=_safe_error(exc))
+                    self._write_state(state, decision=False)
+                return
+            # Installation records its own error while holding the engine lock.
+            # Do not duplicate that write after a later manual choice can commit.
+            with suppress(EngineError, OSError, ValueError, LockError):
                 self._update(
                     version=latest,
                     channel=channel,
                     background=True,
                     expected_decision=decision,
                 )
-            except (EngineError, OSError, ValueError, LockError) as exc:
-                # Update errors are evidence for doctor/status, not a failed
-                # media job. The current generation pointer remains unchanged.
-                with FileLock(self.home / "engine.lock", timeout=0):
-                    state = self._state()
-                    state.update(checked_at=time.time(), last_error=_safe_error(exc))
-                    self._write_state(state)
 
     def maybe_update_background(self) -> bool:
         """Launch a bounded updater after resolving the current run's engine."""

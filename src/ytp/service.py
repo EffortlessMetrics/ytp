@@ -385,7 +385,9 @@ class Application:
         ):
             raise YTPError("Archive source identity is invalid")
         existing = normalize_source(manifest["source_url"], manifest["source_kind"])
-        if existing.kind != source.kind or existing.section != source.section:
+        if existing.kind != source.kind or (
+            existing.kind == "section" and existing.section != source.section
+        ):
             return False
         identity = source_id or source.source_id
         previous = manifest.get("source_id")
@@ -466,7 +468,7 @@ class Application:
             saved = self._saved_source(archive)
             if (
                 saved.kind != requested.kind
-                or saved.section != requested.section
+                or (saved.kind == "section" and saved.section != requested.section)
                 or (
                     requested.source_id
                     and archive.manifest.get("source_id")

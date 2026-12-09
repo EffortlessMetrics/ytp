@@ -41,7 +41,10 @@ def _parent_program(pid_file, *, stay_alive: bool = False) -> str:
     child = textwrap.dedent(f"""
         import os,pathlib,signal,time
         signal.signal(signal.SIGBREAK, signal.SIG_IGN)
-        pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))
+        record = pathlib.Path({str(pid_file)!r})
+        pending = record.with_suffix('.pending')
+        pending.write_text(str(os.getpid()))
+        pending.replace(record)
         time.sleep(30)
     """)
     return textwrap.dedent(f"""
@@ -143,7 +146,10 @@ def test_parent_death_closes_the_only_job_handle_and_stops_descendants(tmp_path)
         from ytp.runner import _spawn_process
         process, owner = _spawn_process(
             [sys.executable, '-c', {_parent_program(child_pid, stay_alive=True)!r}], {{}})
-        pathlib.Path({str(engine_pid)!r}).write_text(str(process.pid))
+        record = pathlib.Path({str(engine_pid)!r})
+        pending = record.with_suffix('.pending')
+        pending.write_text(str(process.pid))
+        pending.replace(record)
         owner.wait()
     """)
     parent = subprocess.Popen(
@@ -154,9 +160,13 @@ def test_parent_death_closes_the_only_job_handle_and_stops_descendants(tmp_path)
     )
     try:
         deadline = time.monotonic() + 10
-        while not child_pid.is_file() and time.monotonic() < deadline:
+        records = (engine_pid, child_pid)
+        while (
+            not all(path.is_file() and path.read_text().strip().isdecimal() for path in records)
+            and time.monotonic() < deadline
+        ):
             time.sleep(0.02)
-        assert child_pid.is_file()
+        assert all(path.is_file() and path.read_text().strip().isdecimal() for path in records)
         parent.kill()
         parent.wait(timeout=5)
         _assert_process_exited(int(engine_pid.read_text()))

@@ -124,8 +124,10 @@ Raw `run` preserves the child exit code. Managed `--json` emits one document wit
 `schema_version = 1` on stdout; progress goes to stderr. Raw execution inherits
 yt-dlp's streams and rejects managed `--json`.
 
-Doctor also returns `1` for an unusable selected engine or media tool. A default
-managed engine that has never been installed is informational. Size-policy
+Doctor also returns `1` for an unusable selected engine or an unusable media tool
+at an explicit `download.ffmpeg_location`. Without an explicit media-tool
+location, unavailable FFmpeg or ffprobe produces informational notes. A default
+managed engine that has never been installed is also informational. Size-policy
 exclusions have their own `policy_excluded` count and do not make an otherwise
 successful download run fail.
 

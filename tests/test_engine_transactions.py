@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from test_engine import CandidateInstaller
 
+from ytp import cli
 from ytp import engine as engine_module
 from ytp.common import atomic_json, read_json
 from ytp.engine import Engine, EngineError, EngineManager
@@ -143,11 +144,13 @@ def test_unconfirmed_installer_shutdown_keeps_candidate_and_prior_selection(tmp_
     assert fresh.status()["pin"] == current.version
 
 
-@pytest.mark.parametrize("change", ["channel", "pin", "unpin", "generation", "aba"])
+@pytest.mark.parametrize("change", ["channel", "same_channel", "pin", "unpin", "generation", "aba"])
 def test_fallback_cannot_overwrite_a_later_manual_decision(tmp_path, monkeypatch, change):
     manager = CandidateInstaller(tmp_path / "engine")
     manager.update(version="2026.11.1")
     current = manager.update(version="2026.12.6")
+    if change == "same_channel":
+        manager.set_policy(channel="stable")
     (manager._generation_dir(current.generation) / "broken").touch()
     load = manager._load
     later = None
@@ -156,8 +159,8 @@ def test_fallback_cannot_overwrite_a_later_manual_decision(tmp_path, monkeypatch
         nonlocal later
         if generation == current.generation and later is None:
             writer = CandidateInstaller(manager.home)
-            if change == "channel":
-                writer.set_policy(channel="nightly")
+            if change in {"channel", "same_channel"}:
+                writer.set_policy(channel="nightly" if change == "channel" else "stable")
             elif change == "pin":
                 writer.pin_version("2026.12.7")
             elif change == "unpin":
@@ -358,3 +361,173 @@ def test_health_bounds_a_hung_startup_without_installing_or_changing_state(tmp_p
     assert result["health"]["status"] == "broken"
     assert "timed out" in result["health"]["error"]
     assert not manager.home.exists()
+
+
+@pytest.mark.parametrize("schema", [[], {}, True, False, 1.0, "1", None, 3])
+def test_invalid_engine_state_schema_is_a_structured_cli_error(tmp_path, capsys, schema):
+    data = tmp_path / "data"
+    state_path = data / "engine" / "state.json"
+    atomic_json(state_path, {"schema": schema})
+    before = state_path.read_bytes()
+    config = tmp_path / "config.toml"
+    config.write_text("")
+    code = cli.main(
+        [
+            "engine",
+            "status",
+            "--config",
+            str(config),
+            "--data-dir",
+            str(data),
+            "--offline",
+            "--json",
+        ]
+    )
+    output = capsys.readouterr()
+    assert code == 2
+    assert len(output.out.splitlines()) == 1
+    assert "engine state schema" in json.loads(output.out)["error"]
+    assert not output.err
+    assert state_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("schema", ["omitted", 1])
+def test_legacy_state_schema_remains_readable_without_migration(tmp_path, schema):
+    prepared = CandidateInstaller(tmp_path / "engine")
+    selected = prepared.update(version="2026.11.1")
+    state = {"current": selected.generation}
+    if schema != "omitted":
+        state["schema"] = schema
+    atomic_json(prepared.state_path, state)
+    before = prepared.state_path.read_bytes()
+    manager = CandidateInstaller(prepared.home)
+    assert manager.resolve(offline=True) == selected
+    assert manager.state_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("uncertain_probe", ["current", "previous"])
+@pytest.mark.parametrize("offline", [False, True])
+def test_unconfirmed_probe_shutdown_cannot_select_or_install_another_engine(
+    tmp_path, monkeypatch, uncertain_probe, offline
+):
+    manager = CandidateInstaller(tmp_path / "engine")
+    previous = manager.update(version="2026.11.1")
+    current = manager.update(version="2026.12.6")
+    target = current if uncertain_probe == "current" else previous
+    if uncertain_probe == "previous":
+        (manager._generation_dir(current.generation) / "broken").touch()
+    before = manager.state_path.read_bytes()
+    probes = []
+    original_load = manager._load
+
+    def unconfirmed_shutdown(*args, **kwargs):
+        raise ProcessError("fixture writer shutdown remains unconfirmed")
+
+    def load(generation, *, probe=True):
+        probes.append(generation)
+        if generation == target.generation:
+            engine_module._run(("fixture-probe",))
+        return original_load(generation, probe=probe)
+
+    monkeypatch.setattr(engine_module, "run_capture", unconfirmed_shutdown)
+    monkeypatch.setattr(manager, "_load", load)
+    monkeypatch.setattr(manager, "update", lambda: pytest.fail("Unexpected replacement install"))
+    with pytest.raises(engine_module._EngineProcessError, match="shutdown remains unconfirmed"):
+        manager.resolve(offline=offline)
+    assert probes == (
+        [current.generation]
+        if uncertain_probe == "current"
+        else [current.generation, previous.generation]
+    )
+    assert manager.state_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("check", ["unchanged", "failed"])
+def test_background_diagnostics_cannot_suppress_offline_startup_fallback(
+    tmp_path, monkeypatch, legacy, check
+):
+    manager = CandidateInstaller(tmp_path / "engine")
+    previous = manager.update(version="2026.11.1")
+    current = manager.update(version="2026.12.6")
+    (manager._generation_dir(current.generation) / "broken").touch()
+    if legacy:
+        atomic_json(
+            manager.state_path,
+            {"current": current.generation, "previous": previous.generation, "checked_at": 0},
+        )
+    revision = manager.status()["revision"]
+    original_load = manager._load
+    diagnostic_state = None
+
+    def checked_version():
+        if check == "failed":
+            raise EngineError("fixture update check failed")
+        return current.version
+
+    def interleaved_load(generation, *, probe=True):
+        nonlocal diagnostic_state
+        if diagnostic_state is None and generation == current.generation:
+            worker = CandidateInstaller(manager.home, update_interval=0)
+            monkeypatch.setattr(worker, "_latest_version", checked_version)
+            worker.background_update()
+            diagnostic_state = read_json(manager.state_path)
+        return original_load(generation, probe=probe)
+
+    monkeypatch.setattr(manager, "_load", interleaved_load)
+    restored = manager.resolve(offline=True)
+    assert restored == previous
+    assert diagnostic_state["schema"] == 2
+    assert diagnostic_state["revision"] == revision
+    assert manager.status()["revision"] == revision + 1
+    assert manager.status()["pin"] == previous.version
+
+
+@pytest.mark.parametrize("choice", ["channel", "unpin", "aba", "pin"])
+def test_failed_background_check_cannot_write_diagnostics_into_later_manual_choice(
+    tmp_path, monkeypatch, choice
+):
+    manager = CandidateInstaller(tmp_path / "engine", update_interval=0)
+    manager.update(version="2026.11.1")
+    later_bytes = None
+
+    def failed_check():
+        nonlocal later_bytes
+        writer = CandidateInstaller(manager.home)
+        if choice == "channel":
+            writer.set_policy(channel="nightly")
+        elif choice == "unpin":
+            writer.unpin()
+        elif choice == "aba":
+            writer.set_policy(channel="nightly")
+            writer.set_policy(channel="stable")
+        else:
+            writer.pin_version("2026.12.6")
+        later_bytes = manager.state_path.read_bytes()
+        raise EngineError("failure from the superseded stable update check")
+
+    monkeypatch.setattr(manager, "_latest_version", failed_check)
+    manager.background_update()
+    assert manager.state_path.read_bytes() == later_bytes
+
+
+def test_background_installer_records_failure_once_without_changing_decision(tmp_path, monkeypatch):
+    manager = CandidateInstaller(tmp_path / "engine", update_interval=0)
+    current = manager.update(version="2026.11.1")
+    revision = manager.status()["revision"]
+    manager.fail_install = True
+    monkeypatch.setattr(manager, "_latest_version", lambda: "2026.12.6")
+    writes = []
+    write = engine_module.atomic_json
+
+    def record_write(path, data):
+        if path == manager.state_path:
+            writes.append(dict(data))
+        return write(path, data)
+
+    monkeypatch.setattr(engine_module, "atomic_json", record_write)
+    manager.background_update()
+    assert len(writes) == 1
+    assert manager.status()["revision"] == revision
+    assert "simulated installer interruption" in manager.status()["last_error"]
+    assert manager.resolve(offline=True) == current

@@ -259,8 +259,10 @@ def run_raw(command: Sequence[str]) -> int:
         _stop_process(process, job=job)
         return 130
     finally:
-        if job is not None:
+        try:
             job.close()
+        finally:
+            job.dispose()
 
 
 class Runner:
@@ -324,6 +326,8 @@ class Runner:
         process, job = _spawn_process([*self.command, *args], options)
         messages: queue.Queue = queue.Queue(maxsize=128)
         stop_readers = threading.Event()
+        reader_claim = threading.Lock()
+        unclaimed_pipes = {pipe for pipe in (process.stdout, process.stderr) if pipe is not None}
 
         def send_message(message: tuple) -> None:
             while not stop_readers.is_set():
@@ -334,6 +338,10 @@ class Runner:
                     pass
 
         def read_pipe(pipe: Any, label: str) -> None:
+            with reader_claim:
+                if pipe not in unclaimed_pipes:
+                    return  # Startup cleanup already closed this stream.
+                unclaimed_pipes.remove(pipe)
             try:
                 while not stop_readers.is_set() and (chunk := pipe.readline(_MAX_LINE + 1)):
                     oversized = len(chunk) > _MAX_LINE and not chunk.endswith("\n")
@@ -350,12 +358,7 @@ class Runner:
                 pipe.close()
                 send_message((label, None, False))
 
-        threads = [
-            threading.Thread(target=read_pipe, args=(process.stdout, "out"), daemon=True),
-            threading.Thread(target=read_pipe, args=(process.stderr, "err"), daemon=True),
-        ]
-        for thread in threads:
-            thread.start()
+        threads: list[threading.Thread] = []
         ended = 0
         tail: deque[str] = deque()
         tail_size = 0
@@ -364,6 +367,15 @@ class Runner:
         started = time.monotonic()
         drain_deadline = None
         try:
+            for pipe, label in ((process.stdout, "out"), (process.stderr, "err")):
+                thread = threading.Thread(target=read_pipe, args=(pipe, label), daemon=True)
+                threads.append(thread)
+                try:
+                    thread.start()
+                except RuntimeError as error:
+                    raise RunnerError(
+                        f"Could not start yt-dlp output reader: {redact(str(error))}"
+                    ) from error
             # EOF only means the child released these pipes. It may still be
             # running, so keep enforcing its deadline until it has also exited.
             while True:
@@ -413,6 +425,15 @@ class Runner:
                 # turning bounded process shutdown into a blocking pipe close.
                 stop_readers.set()
                 raise
+            finally:
+                job.dispose()
+                # Claiming a stream and starting its first read are serialized
+                # with this close. This also handles interruption after native
+                # thread creation but before Thread.start returns to the caller.
+                with reader_claim:
+                    for pipe in unclaimed_pipes:
+                        pipe.close()
+                    unclaimed_pipes.clear()
             # Drain before joining: a producer may otherwise remain blocked on a
             # full queue when the consumer was interrupted.
             cleanup_deadline = time.monotonic() + 5
@@ -424,14 +445,16 @@ class Runner:
                 except queue.Empty:
                     pass
                 for thread in threads:
-                    thread.join(timeout=0.01)
+                    if thread.ident is not None:
+                        thread.join(timeout=0.01)
             stop_readers.set()
             if job is not None:
                 for thread in threads:
                     if thread.is_alive() and thread.native_id is not None:
                         job.cancel_reader_io(thread.native_id)
                 for thread in threads:
-                    thread.join(timeout=1)
+                    if thread.ident is not None:
+                        thread.join(timeout=1)
             if any(thread.is_alive() for thread in threads):
                 raise RunnerError("Could not finish reading yt-dlp output during bounded shutdown")
 
@@ -823,6 +846,7 @@ class Runner:
             and process.returncode == 0
             and protocol_ok
             and not required
+            and not missing_required
             and size_policy is not None
             and f"--{size_policy.replace('_', '-')}" in explicit_options
         )
@@ -839,18 +863,23 @@ class Runner:
                 "identity_mismatch",
                 "The engine reported conflicting media identities for one acquisition.",
             )
-        elif "does not pass filter (!playlist_index)" in diagnostic:
-            status, category, message = (
-                "failed",
-                "identity",
-                "The item URL resolved to a collection; managed acquisition cannot select "
-                "one entry safely. Use an individual item URL or `ytp run`.",
-            )
         elif success:
             status, category, message = (
                 ("metadata" if recipe == "metadata" else "complete"),
                 None,
                 None,
+            )
+        elif any(
+            re.fullmatch(
+                r"\[download\] .+ does not pass filter \(!playlist_index\), skipping \.\.", line
+            )
+            for line in diagnostic.splitlines()
+        ):
+            status, category, message = (
+                "failed",
+                "identity",
+                "The item URL resolved to a collection; managed acquisition cannot select "
+                "one entry safely. Use an individual item URL or `ytp run`.",
             )
         elif policy_excluded:
             status, category, message = (

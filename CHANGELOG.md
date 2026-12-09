@@ -28,8 +28,6 @@
   keep everyday examples on one line for cross-shell use.
 - Accept an explicitly escaped source after `--`, including a single-hyphen
   video ID, while preserving native-option passthrough and no-source continuation.
-- Mark the development distribution name as temporary while retaining the `ytp`
-  command and source-install instructions.
 - Make `ytp URL` the normal workflow: videos download directly, while channels,
   sections, and playlists create or continue an archive in the current directory.
 - Continue a saved archive with `ytp` alone. Reuse saved source identity,

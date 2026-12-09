@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -46,39 +48,41 @@ class ProcessOwner:
     def _read_status(self, timeout: float = 0) -> None:
         if self.status_fd is None:
             return
-        import select
-
-        while select.select([self.status_fd], [], [], timeout)[0]:
-            chunk = os.read(self.status_fd, 8192)
-            if not chunk:
-                os.close(self.status_fd)
-                self.status_fd = None
-                return
-            self._status_buffer += chunk
-            while b"\n" in self._status_buffer:
-                line, self._status_buffer = self._status_buffer.split(b"\n", 1)
-                try:
-                    message = json.loads(line)
-                except ValueError as error:
-                    raise ProcessError("The writer supervisor sent an invalid status") from error
-                if not isinstance(message, dict):
-                    raise ProcessError("The writer supervisor sent an invalid status")
-                if isinstance(message.get("pid"), int):
-                    self._started = True
-                if isinstance(message.get("error"), str):
-                    self._startup_error = message["error"]
-                if isinstance(message.get("shutdown_error"), str):
-                    self._shutdown_error = redact(message["shutdown_error"])[:1000]
-                if "stopping" in message:
-                    grace = float(message["stopping"])
-                    deadline = time.monotonic() + min(3.0, max(0.0, grace)) + 5
-                    if self._stop_deadline is None:
-                        self._stop_deadline = deadline
-                    else:
-                        self._stop_deadline = min(self._stop_deadline, deadline)
-                if message.get("complete") is True:
-                    self._confirmed = True
-            timeout = 0
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.status_fd, selectors.EVENT_READ)
+            while selector.select(timeout):
+                chunk = os.read(self.status_fd, 8192)
+                if not chunk:
+                    os.close(self.status_fd)
+                    self.status_fd = None
+                    return
+                self._status_buffer += chunk
+                while b"\n" in self._status_buffer:
+                    line, self._status_buffer = self._status_buffer.split(b"\n", 1)
+                    try:
+                        message = json.loads(line)
+                    except ValueError as error:
+                        raise ProcessError(
+                            "The writer supervisor sent an invalid status"
+                        ) from error
+                    if not isinstance(message, dict):
+                        raise ProcessError("The writer supervisor sent an invalid status")
+                    if isinstance(message.get("pid"), int):
+                        self._started = True
+                    if isinstance(message.get("error"), str):
+                        self._startup_error = message["error"]
+                    if isinstance(message.get("shutdown_error"), str):
+                        self._shutdown_error = redact(message["shutdown_error"])[:1000]
+                    if "stopping" in message:
+                        grace = float(message["stopping"])
+                        deadline = time.monotonic() + min(3.0, max(0.0, grace)) + 5
+                        if self._stop_deadline is None:
+                            self._stop_deadline = deadline
+                        else:
+                            self._stop_deadline = min(self._stop_deadline, deadline)
+                    if message.get("complete") is True:
+                        self._confirmed = True
+                timeout = 0
 
     def wait_started(self) -> None:
         deadline = time.monotonic() + 5
@@ -188,6 +192,21 @@ class ProcessOwner:
         if self.job is not None:
             self.job.cancel_reader_io(thread_id)
 
+    def dispose(self) -> None:
+        """Release caller IPC after terminal use; guardian lock leases stay held.
+
+        ``close`` remains retryable when shutdown is unconfirmed. Callers that
+        abandon the owner must separately dispose these raw descriptors.
+        """
+        for attribute in ("owner_fd", "status_fd"):
+            descriptor = getattr(self, attribute)
+            if descriptor is not None:
+                setattr(self, attribute, None)
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+
 
 def _spawn_posix(
     command: Sequence[str], options: dict[str, Any]
@@ -227,6 +246,8 @@ def _spawn_posix(
             if owner is not None:
                 owner.close()
         finally:
+            if owner is not None:
+                owner.dispose()
             if process is not None:
                 for pipe in (process.stdin, process.stdout, process.stderr):
                     if pipe is not None:
@@ -301,28 +322,69 @@ def run_capture(
             "cwd": cwd,
         },
     )
+    finished = threading.Event()
+    output: tuple[str, str] | None = None
+    capture_error: BaseException | None = None
+
+    def collect() -> None:
+        nonlocal output, capture_error
+        try:
+            # A timed communicate repeatedly joins all accumulated POSIX data
+            # into TimeoutExpired. Collect once, while the caller below owns
+            # deadline and descendant supervision independently.
+            output = process.communicate()
+        except BaseException as error:
+            capture_error = error
+        finally:
+            # Only this collector closes streams after starting. Closing one
+            # from the caller could block on its read lock after failed cleanup.
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError as error:
+                        if capture_error is None:
+                            capture_error = error
+            finished.set()
+
+    def collected() -> tuple[str, str]:
+        if not finished.wait(5):
+            raise ProcessError("The owned command stopped but its output streams did not close")
+        if capture_error is not None:
+            raise capture_error
+        assert output is not None
+        return output
+
+    collector = threading.Thread(target=collect, name="ytp-capture", daemon=True)
     try:
-        while True:
+        try:
+            collector.start()
+        except RuntimeError:
+            # Thread creation failed before a reader could own either stream.
+            for pipe in (process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+            raise
+        while not finished.is_set():
             if owner.poll() is not None:
                 owner.close()
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 owner.stop()
-                stdout, stderr = process.communicate(timeout=5)
+                stdout, stderr = collected()
                 raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
-            try:
-                stdout, stderr = process.communicate(timeout=min(0.1, remaining))
-                owner.close()
-                if process.returncode == 125 and owner.diagnostic:
-                    stderr = f"{stderr}\nWriter supervisor: {owner.diagnostic}".strip()
-                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-            except subprocess.TimeoutExpired:
-                continue
+            finished.wait(min(0.05, remaining))
+        stdout, stderr = collected()
+        owner.close()
+        if process.returncode == 125 and owner.diagnostic:
+            stderr = f"{stderr}\nWriter supervisor: {owner.diagnostic}".strip()
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
     except BaseException:
         owner.stop()
         raise
     finally:
-        owner.close()
-        for pipe in (process.stdout, process.stderr):
-            if pipe is not None:
-                pipe.close()
+        try:
+            owner.close()
+        finally:
+            owner.dispose()

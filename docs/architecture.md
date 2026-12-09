@@ -112,7 +112,10 @@ generation pointers, and a monotonic decision revision in one atomic JSON
 replacement. An interrupted pin or rollback therefore leaves the complete old
 or new decision. Fallback and background activation compare the revision and
 effective policy as well as both pointers. This catches an intervening manual
-change even when the selected generation ends up unchanged.
+change even when the selected generation ends up unchanged. Diagnostic writes
+preserve that revision, so a timestamp or update error cannot suppress a valid
+fallback. Background errors are recorded only if the observed decision still
+matches.
 
 Legacy schema-1 state and its separate policy file are imported on the first
 successful mutation. Read-only commands do not migrate them. Only explicit CLI

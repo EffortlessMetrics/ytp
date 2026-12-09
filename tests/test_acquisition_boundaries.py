@@ -109,6 +109,22 @@ def test_runner_rejects_collection_locator_before_media_and_accepts_single_embed
 
 
 @pytest.mark.integration
+def test_filter_notice_text_in_a_completed_filename_is_not_a_collection_rejection(
+    local_sources, tmp_path
+):
+    base, runner = local_sources
+    destination = tmp_path / "download"
+    result = runner.download(
+        f"{base}/first.wav",
+        destination,
+        output_template="does not pass filter (!playlist_index).%(ext)s",
+    )
+    assert result["status"] == "complete", result
+    assert result["error_category"] is None
+    assert (destination / "does not pass filter (!playlist_index).wav").stat().st_size > 0
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("option,value", [("--max-filesize", "1"), ("--min-filesize", "1M")])
 def test_size_exclusion_is_persisted_and_reconsidered_when_policy_changes(
     settings, local_sources, tmp_path, option, value
@@ -205,6 +221,35 @@ def test_size_diagnostic_does_not_hide_failed_or_invalid_execution(
     assert result["status"] == "failed", result
 
 
+def test_size_skip_with_missing_moved_media_remains_a_retryable_failure(settings, tmp_path):
+    source = "https://example.test/first.wav"
+    item = {"id": "first", "extractor_key": "Generic", "webpage_url": source}
+    script = tmp_path / "engine.py"
+    script.write_text(
+        "import json\n"
+        f"print('__YTP_INFO__' + json.dumps({item!r}))\n"
+        "print('[download] File is larger than max-filesize (204 bytes > 1 bytes). Aborting.')\n"
+        "print('__YTP_FILE__' + json.dumps({'id':'first','extractor_key':'Generic',"
+        "'filepath':'missing.wav'}))\n"
+        "print('__YTP_DONE__' + json.dumps({'id':'first','extractor_key':'Generic'}))\n",
+        encoding="utf-8",
+    )
+
+    class InconsistentRunner(Runner):
+        def discover(self, source, **kwargs):
+            return Discovery(items=[item], source_kind="video", source_url=source)
+
+    app = Application(settings)
+    app._runner = InconsistentRunner((sys.executable, str(script)))
+    destination = tmp_path / "archive"
+    result = app.archive(source, to=destination, extra_args=("--max-filesize", "1"))
+    assert result["failed"] == 1, result
+    assert result["policy_excluded"] == 0
+    archive = Archive.open(destination)
+    assert archive.status()["acquisitions"] == {"failed": 1}
+    assert len(archive.plan(result["variant"], retry=True, persist=False)) == 1
+
+
 def test_every_completion_event_must_have_the_same_identity(tmp_path):
     media = tmp_path / "media.wav"
     media.write_bytes(b"fixture")
@@ -274,6 +319,34 @@ def test_adoption_accepts_recorded_alias_after_canonicalization_and_rejects_unkn
         with pytest.raises(YTPError, match="different source"):
             app.adopt(destination, source)
         assert archive.manifest_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("presentation", ["shorts", "live"])
+def test_video_adoption_and_continuation_accept_presentation_urls(settings, tmp_path, presentation):
+    source = f"https://www.youtube.com/{presentation}/abcdefghijk"
+    canonical = "https://www.youtube.com/watch?v=abcdefghijk"
+    destination = tmp_path / "legacy"
+    destination.mkdir()
+    item = {"id": "abcdefghijk", "extractor_key": "Youtube", "webpage_url": canonical}
+    (destination / "first.info.json").write_text(json.dumps(item), encoding="utf-8")
+    media = destination / "first.mkv"
+    media.write_bytes(b"existing local media")
+
+    class DiscoveryOnly:
+        def discover(self, source, **kwargs):
+            return Discovery(
+                items=[item], source_kind="video", source_url=source, source_id=item["id"]
+            )
+
+    app = Application(settings)
+    app._runner = DiscoveryOnly()
+    assert app.adopt(destination, source)["adopted"] == 1
+    assert Archive.open(destination).manifest["source_url"] == canonical
+    assert app.adopt(destination, canonical)["adopted"] == 0
+    assert app.archive(source, to=destination, plan=True)["known_work"] == []
+    with pytest.raises(YTPError, match="different source"):
+        app.adopt(destination, f"https://www.youtube.com/{presentation}/0123456789a")
+    assert media.read_bytes() == b"existing local media"
 
 
 @pytest.mark.parametrize("ledger_state", ["missing", "invalid_encoding", "directory"])
