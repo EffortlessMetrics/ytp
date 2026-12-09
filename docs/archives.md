@@ -27,7 +27,7 @@ PowerShell handle shorthand and other shell-specific cases.
 | A playlist URL containing `list` | The playlist |
 | A channel root or `@handle` | The channel's `videos`, `shorts`, and `streams` tabs |
 | A channel URL ending in `/videos`, `/shorts`, or `/streams` | That section only |
-| Another supported HTTP(S) URL | Video intent; use `--as playlist` for a collection |
+| Another supported HTTP(S) URL | One item; persistent generic collections are unsupported |
 
 ```sh
 # One item, with state for subsequent checks and recovery.
@@ -47,6 +47,13 @@ ytp "https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID" --as playlist --
 requires an explicit section URL. Channel and section intent currently apply to
 YouTube; extraction and ordinary downloads otherwise use yt-dlp's supported
 sites.
+
+Persistent collection archives currently require YouTube. Generic single-item
+URLs can be archived if their extraction is unambiguous. A generic collection
+can give several entries the same webpage URL, which is not enough to reacquire
+each entry independently. YTP rejects those locators before managed downloads;
+use `ytp run` for unrestricted upstream collection behavior. One-off
+`get --as playlist` can process entries with independent item URLs.
 
 Without `--to`, a new archive uses the current directory itself. An explicitly
 configured `[archive].root` instead creates source-specific directories below
@@ -96,6 +103,12 @@ files or erase its earlier observations.
 Live, upcoming, and still-processing items are deferred. A later sync can observe
 their changed status and acquire them then. A retry without discovery cannot
 learn that a previously observed live item has finished.
+
+When yt-dlp confirms a skip under explicitly selected `--min-filesize` or
+`--max-filesize` limits, YTP records `policy_excluded`, with the reason visible
+in `status --json`. These exclusions do not count as failures or acquired media
+and do not trip the failure circuit. The same acquisition variant stays excluded
+on later runs; changing the size options creates a new variant that can be attempted.
 
 ```sh
 # Network discovery, without creating an archive or downloading media.
@@ -296,6 +309,10 @@ unverified and does not suppress a future acquisition. Generic legacy sidecars
 without a usable webpage URL cannot establish an unambiguous remote identity and
 are not automatically adopted as completed media.
 
+An explicit ledger is validated before creating archive state or saving an auth
+reference. Adoption into an existing archive accepts its recorded source aliases
+after a channel handle has been resolved to a stable channel ID.
+
 Previously acquired variants retain their verification evidence. Running adopt
 again cannot bless altered bytes, replace an expected hash, or rehabilitate a
 failed retry through file presence alone. Use audit and explicit repair for
@@ -315,6 +332,12 @@ YTP serializes cooperating archive writers and uses SQLite's rollback journal.
 Files and database changes are reconciled through recorded intent and recovery;
 they are not one atomic transaction. Programs invoked outside YTP do not honor
 its locks or update its state.
+
+On POSIX, a private supervisor retains the archive and destination lock leases
+until the downloader's process group stops, including when the YTP caller is
+killed. Interrupted work becomes available to a later run only after those
+leases are released. Windows uses an owned Job Object for process cleanup. See
+[process ownership](architecture.md#intent-is-explicit) for the containment limits.
 
 The implementation relies on ordinary local filesystem locking and atomic
 renames. Network shares and cloud-synchronized folders are not qualified for

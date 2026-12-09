@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ytp.archive import Archive, item_key, recipe_base
+from ytp.archive import AdoptionLedger, Archive, item_key, recipe_base
 from ytp.common import FileLock, YTPError, atomic_json, read_json, redact
 from ytp.config import Settings
 from ytp.engine import Engine, EngineManager
 from ytp.runner import Discovery, Runner, validate_extra_args
-from ytp.sources import Source, normalize_source
+from ytp.sources import YOUTUBE_HOSTS, Source, normalize_source
 
 SUCCESS = {"success", "complete", "downloaded", "metadata"}
 BLOCKING = {"bot", "rate_limit", "rate-limit", "disk", "disk_full", "identity"}
@@ -52,6 +52,10 @@ class Circuit:
         category = result.get("error_category")
         if result.get("status") in SUCCESS:
             self.failures = 0
+        elif result.get("status") == "policy_excluded":
+            # An intentional exclusion neither fails nor establishes recovery
+            # from a preceding transport or extractor failure.
+            pass
         elif category in BLOCKING:
             self.reason = str(category)
         elif category in TRANSIENT:
@@ -145,6 +149,7 @@ class Application:
                 "succeeded",
                 "failed",
                 "deferred",
+                "policy_excluded",
                 "stopped",
                 "discovery_complete",
             }
@@ -242,6 +247,7 @@ class Application:
         recipe = recipe or self.settings.recipe
         destination = (to or self.settings.download_dir or Path.cwd()).expanduser().resolve()
         discovery = self.inspect(source, kind, auth)
+        self._validate_discovery(discovery)
         items = _unique(discovery.items)
         selected = items[:limit] if limit is not None else items
         if plan:
@@ -264,6 +270,7 @@ class Application:
             "succeeded": 0,
             "failed": 0,
             "deferred": 0,
+            "policy_excluded": 0,
             "stopped": None,
             "results": [],
             "discovery_complete": discovery.complete,
@@ -292,6 +299,8 @@ class Application:
                     result["succeeded"] += 1
                 elif outcome["status"] == "deferred":
                     result["deferred"] += 1
+                elif outcome["status"] == "policy_excluded":
+                    result["policy_excluded"] += 1
                 else:
                     result["failed"] += 1
                 if self.circuit.observe(outcome):
@@ -312,6 +321,29 @@ class Application:
             self.circuit.reason = "identity"
             raise YTPError(
                 "The source returned conflicting channel identities; no observations were imported"
+            )
+        items = _unique(discovery.items)
+        if discovery.source_kind == "video" and len(items) > 1:
+            raise YTPError(
+                "Video intent resolved to multiple media items; no media or archive state was "
+                "written. Use individual item URLs, or `ytp run` for the upstream collection."
+            )
+        locators: dict[str, str] = {}
+        for item in items:
+            url, identity = _url(item), item_key(item)
+            previous = locators.setdefault(url, identity)
+            if previous != identity:
+                raise YTPError(
+                    "Multiple collection entries share one webpage URL; managed acquisition "
+                    "cannot select them safely. Use individual item URLs or `ytp run`."
+                )
+
+    @staticmethod
+    def _validate_archive_source(source: Source) -> None:
+        if source.kind != "video" and urlsplit(source.url).hostname not in YOUTUBE_HOSTS:
+            raise YTPError(
+                "Persistent collection archives currently require a YouTube source. "
+                "Use individual item URLs for other sites, or `ytp run` for the collection."
             )
 
     def _register(self, archive: Archive) -> None:
@@ -417,6 +449,7 @@ class Application:
         validate_extra_args(extra_args)
         self._online()
         requested = normalize_source(source, kind)
+        self._validate_archive_source(requested)
         destination = (
             to.expanduser().resolve()
             if to
@@ -619,10 +652,14 @@ class Application:
         validate_extra_args(extra_args)
         self._online()
         archive = Archive.open(path)
+        self._validate_archive_source(self._saved_source(archive))
         with archive.lock():
             profile = auth or archive.manifest.get("auth_profile")
             source = self._saved_source(archive)
+            self._validate_archive_source(source)
             discovery = self.inspect(source.url, source.kind, profile) if discover else None
+            if discovery is not None:
+                self._validate_discovery(discovery)
             if plan:
                 base, variant, _ = self._archive_recipe(archive, recipe, extra_args, persist=False)
                 # The plan is based on current archive observations. Fresh discovery is
@@ -667,6 +704,7 @@ class Application:
         extra_args: tuple[str, ...] = (),
     ) -> dict:
         self.settings.auth_args(auth)
+        self._validate_archive_source(self._saved_source(archive))
         if discovery is not None:
             self._validate_discovery(discovery)
         recipe, variant, effective_args = self._archive_recipe(
@@ -712,6 +750,7 @@ class Application:
             "succeeded": 0,
             "failed": 0,
             "deferred": 0,
+            "policy_excluded": 0,
             "stopped": None,
             "recovered": recovered,
             "discovery_complete": discovery.complete if discovery else None,
@@ -750,6 +789,8 @@ class Application:
                     result["succeeded"] += 1
                 elif outcome["status"] == "deferred":
                     result["deferred"] += 1
+                elif outcome["status"] == "policy_excluded":
+                    result["policy_excluded"] += 1
                 else:
                     result["failed"] += 1
                 if self.circuit.observe(outcome):
@@ -785,8 +826,16 @@ class Application:
         auth: str | None = None,
     ) -> dict:
         normalized = normalize_source(source, kind)
+        self._validate_archive_source(normalized)
+        path = path.expanduser().resolve()
         if not path.is_dir():
             raise YTPError("Adoption requires an existing directory")
+        # Validate explicit input before creating the archive or saving auth.
+        # Pass the parsed snapshot on so a changed ledger cannot cause a second
+        # read failure after those writes.
+        selected_ledger = AdoptionLedger.read(ledger) if ledger is not None else None
+        if auth:
+            self.settings.auth_args(auth)
         marker = path / ".ytp/archive.json"
         archive = (
             Archive.open(path)
@@ -799,16 +848,12 @@ class Application:
                 source_id=normalized.source_id,
             )
         )
-        if (
-            normalize_source(archive.manifest["source_url"], archive.manifest["source_kind"]).url
-            != normalized.url
-        ):
-            raise YTPError("Existing archive belongs to a different source")
         with archive.lock():
+            if not self._same_source(archive.manifest, normalized):
+                raise YTPError("Existing archive belongs to a different source")
+            result = archive.adopt(recipe=recipe, ledger=selected_ledger)
             if auth:
-                self.settings.auth_args(auth)
                 archive.manifest["auth_profile"] = auth
                 atomic_json(archive.manifest_path, archive.manifest)
-            result = archive.adopt(recipe=recipe, ledger=ledger)
         self._register(archive)
         return {"command": "adopt", "archive": str(archive.root), **result}

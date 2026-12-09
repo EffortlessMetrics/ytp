@@ -139,7 +139,12 @@ def item_from_info(
         info.get("extractor_key") or info.get("ie_key") or info.get("extractor") or "generic"
     )
     media_id = str(info.get("id") or "")
-    url = info.get("webpage_url") or info.get("original_url") or info.get("url")
+    url = info.get("webpage_url") or info.get("original_url")
+    if not url:
+        # A flat URL entry names an extraction target. A full media record's
+        # `url` instead names a format and may expire; re-extract the original
+        # source rather than turning that temporary URL into archive identity.
+        url = info.get("url") if info.get("_type") in {"url", "url_transparent"} else source_url
     if str(extractor).lower() == "youtube" and _VIDEO_ID.fullmatch(media_id):
         url = "https://www.youtube.com/watch?" + urlencode({"v": media_id})
     return {

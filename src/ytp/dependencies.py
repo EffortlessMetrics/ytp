@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .common import sanitize_text
+from .processes import ProcessError, run_capture
 
 
 @dataclass(frozen=True)
@@ -31,19 +32,13 @@ def _check(name: str, path: Path | None, *, probe: bool) -> ToolCheck:
     if not probe:
         return ToolCheck(name, executable, True)
     try:
-        result = subprocess.run(
+        result = run_capture(
             [executable, "-version"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=5,
-            check=False,
         )
     except subprocess.TimeoutExpired:
         return ToolCheck(name, executable, False, error=f"{name} version check timed out")
-    except OSError as error:
+    except (OSError, ProcessError) as error:
         return ToolCheck(name, executable, False, error=f"Cannot execute {name}: {error}")
     if result.returncode:
         return ToolCheck(

@@ -19,6 +19,7 @@ import uuid
 from collections import Counter
 from collections.abc import Generator
 from contextlib import closing, contextmanager, nullcontext, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -179,6 +180,36 @@ PRAGMA user_version = 1;
 
 class ArchiveError(YTPError):
     """An archive could not be used without risking its existing state."""
+
+
+@dataclass(frozen=True)
+class AdoptionLedger:
+    """A completely read ledger, prepared before an application creates state."""
+
+    entries: tuple[tuple[str, str, str], ...]
+    invalid: int = 0
+
+    @classmethod
+    def read(cls, path: Path | str) -> AdoptionLedger:
+        ledger_path = Path(path).expanduser()
+        entries: list[tuple[str, str, str]] = []
+        invalid = 0
+        try:
+            ledger_path = ledger_path.resolve()
+            with ledger_path.open(encoding="utf-8-sig") as stream:
+                for line in stream:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split(maxsplit=1)
+                    if len(parts) != 2 or not parts[0] or not parts[1]:
+                        invalid += 1
+                        continue
+                    extractor, media_id = parts[0].lower(), parts[1]
+                    entries.append((f"{extractor}:{media_id}", extractor, media_id))
+        except (OSError, UnicodeError) as exc:
+            raise ArchiveError(f"Cannot read adoption ledger: {ledger_path}") from exc
+        return cls(tuple(entries), invalid)
 
 
 def _now() -> str:
@@ -614,7 +645,7 @@ class Archive:
                 repair_needed = bool(acquisition["acquired_at"]) and not self._required_present(
                     db, row["item_key"], recipe
                 )
-                if state in {"running", "repairing"}:
+                if state in {"running", "repairing", "policy_excluded"}:
                     continue
                 if state in {"complete", "metadata_complete"}:
                     if not repair or self._required_present(db, row["item_key"], recipe):
@@ -676,17 +707,21 @@ class Archive:
             else state
         )
         state = "pending" if state in {"interrupted", "cancelled"} else state
-        if state not in {"complete", "failed", "pending", "deferred"}:
+        if state not in {"complete", "failed", "pending", "deferred", "policy_excluded"}:
             state = "failed"
         artifacts = []
         category, message = result.get("error_category"), result.get("error_message")
         reported = result.get("item")
-        if state == "complete" and isinstance(reported, dict) and reported.get("id"):
+        if (
+            state in {"complete", "policy_excluded"}
+            and isinstance(reported, dict)
+            and reported.get("id")
+        ):
             if item_key(reported) != key:
                 state, category, message = (
                     "failed",
                     "identity_mismatch",
-                    "Downloaded media identity differs from the planned item",
+                    "Reported media identity differs from the planned item",
                 )
         if state == "complete":
             for artifact in result.get("artifacts", []):
@@ -1070,6 +1105,13 @@ class Archive:
                     "WHERE status='failed' ORDER BY item_key"
                 )
             ]
+            policy_exclusions = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT item_key,recipe,error_category,error_message FROM acquisitions "
+                    "WHERE status='policy_excluded' ORDER BY item_key"
+                )
+            ]
             excluded = db.execute("SELECT COUNT(*) FROM exclusions").fetchone()[0]
             ledger_count = db.execute("SELECT COUNT(*) FROM legacy_ledger").fetchone()[0]
             present_media = {
@@ -1093,6 +1135,7 @@ class Archive:
             "missing": missing,
             "excluded": excluded,
             "failures": failures,
+            "policy_exclusions": policy_exclusions,
             "last_scan": dict(latest) if latest else None,
             "legacy_ledger": {"entries": ledger_count, "unverified": unresolved},
         }
@@ -1260,7 +1303,7 @@ class Archive:
         self,
         *,
         recipe: str | None = None,
-        ledger: Path | str | None = None,
+        ledger: Path | str | AdoptionLedger | None = None,
         item_keys: set[str] | None = None,
         include_ledger: bool = True,
     ) -> dict[str, Any]:
@@ -1277,30 +1320,19 @@ class Archive:
         eligible = frozenset(item_keys) if item_keys is not None else None
         ledger_entries: list[tuple[str, str, str]] = []
         if include_ledger:
-            ledger_path = (
-                Path(ledger).expanduser() if ledger is not None else self.root / "downloaded.txt"
-            )
-            try:
-                if ledger is not None:
-                    ledger_path = ledger_path.resolve()
-                # Read the complete ledger before adopting any sidecars. An explicit
-                # missing/unreadable path must not produce a partially adopted archive.
-                if ledger is not None or ledger_path.exists():
-                    with ledger_path.open(encoding="utf-8-sig") as stream:
-                        for line in stream:
-                            line = line.strip()
-                            if not line:
-                                continue
-                            parts = line.split(maxsplit=1)
-                            if len(parts) != 2 or not parts[0] or not parts[1]:
-                                ledger_invalid += 1
-                                continue
-                            extractor, media_id = parts[0].lower(), parts[1]
-                            key = f"{extractor}:{media_id}"
-                            if eligible is None or key in eligible:
-                                ledger_entries.append((key, extractor, media_id))
-            except (OSError, UnicodeError) as exc:
-                raise ArchiveError(f"Cannot read adoption ledger: {ledger_path}") from exc
+            if isinstance(ledger, AdoptionLedger):
+                prepared = ledger
+            else:
+                ledger_path = ledger if ledger is not None else self.root / "downloaded.txt"
+                prepared = (
+                    AdoptionLedger.read(ledger_path)
+                    if ledger is not None or Path(ledger_path).exists()
+                    else AdoptionLedger(())
+                )
+            ledger_invalid = prepared.invalid
+            ledger_entries = [
+                row for row in prepared.entries if eligible is None or row[0] in eligible
+            ]
         media_directories: dict[Path, dict[str, list[Path]]] = {}
         nested_archives: dict[Path, bool] = {}
 

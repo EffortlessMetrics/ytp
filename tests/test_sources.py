@@ -87,3 +87,26 @@ def test_item_projection_drops_temporary_format_urls_and_keeps_occurrence():
     assert result["section"] == "videos"
     assert "formats" not in result
     assert "token" not in str(result)
+
+
+def test_generic_projection_does_not_promote_a_format_url_into_an_item_locator():
+    source = "https://example.test/collection"
+    item = item_from_info(
+        {
+            "id": "first",
+            "extractor_key": "HTML5MediaEmbed",
+            "url": "https://cdn.example.test/media?token=temporary",
+        },
+        source_url=source,
+    )
+    assert item["webpage_url"] == source
+    assert "token" not in str(item)
+
+
+def test_typed_flat_url_entry_preserves_its_individual_locator():
+    url = "https://example.test/items/first"
+    item = item_from_info(
+        {"_type": "url", "id": "first", "ie_key": "Example", "url": url},
+        source_url="https://example.test/collection",
+    )
+    assert item["webpage_url"] == url

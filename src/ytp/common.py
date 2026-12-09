@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,8 +22,33 @@ class LockError(YTPError):
     pass
 
 
+_LOCK_DESCRIPTORS: set[int] = set()
+_LOCK_REGISTRY = threading.Lock()
+
+
+def duplicate_lock_descriptors() -> tuple[int, ...]:
+    """Lease currently held POSIX locks to an owned child supervisor.
+
+    ``flock`` belongs to the shared open file description. Duplicating it before
+    spawning leaves no interval in which parent death can release exclusivity
+    while the supervised writer is still alive.
+    """
+    if os.name == "nt":
+        return ()
+    duplicates: list[int] = []
+    try:
+        with _LOCK_REGISTRY:
+            for descriptor in _LOCK_DESCRIPTORS:
+                duplicates.append(os.dup(descriptor))
+    except BaseException:
+        for descriptor in duplicates:
+            os.close(descriptor)
+        raise
+    return tuple(duplicates)
+
+
 class FileLock:
-    """An OS-held advisory lock; process death releases it, without stale PID guessing.
+    """An OS-held advisory lock, optionally leased to a POSIX writer supervisor.
 
     The lock file remains in place. Removing it would let two processes lock different
     inodes under the same pathname. Only cooperating YTP processes honor this lock.
@@ -72,6 +98,8 @@ class FileLock:
                     import fcntl
 
                     fcntl.flock(self._file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with _LOCK_REGISTRY:
+                        _LOCK_DESCRIPTORS.add(self._file.fileno())
                 self._depth = 1
                 return self
             except OSError as error:
@@ -92,12 +120,12 @@ class FileLock:
 
                     self._file.seek(0)
                     msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
             finally:
-                self._file.close()
+                with _LOCK_REGISTRY:
+                    _LOCK_DESCRIPTORS.discard(self._file.fileno())
+                    # Explicit LOCK_UN would also unlock a supervisor's lease.
+                    # Closing releases the lock only after its last owner exits.
+                    self._file.close()
                 self._file = None
 
 

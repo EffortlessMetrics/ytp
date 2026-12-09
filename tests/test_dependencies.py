@@ -11,6 +11,7 @@ import pytest
 from ytp import cli
 from ytp.archive import Archive
 from ytp.dependencies import media_tools
+from ytp.processes import ProcessError
 
 
 def tool_bundle(tmp_path: Path) -> dict[str, Path]:
@@ -80,7 +81,7 @@ def test_version_probes_are_local_bounded_and_use_explicit_paths(
         calls.append((command, kwargs))
         return SimpleNamespace(returncode=0, stdout=f"{Path(command[0]).stem} version fixture\n")
 
-    monkeypatch.setattr("ytp.dependencies.subprocess.run", run)
+    monkeypatch.setattr("ytp.dependencies.run_capture", run)
     tools = media_tools(bundle["ffmpeg"], probe=True)
     assert len(calls) == 2
     assert tools["ffmpeg"].version == "ffmpeg version fixture"
@@ -89,10 +90,9 @@ def test_version_probes_are_local_bounded_and_use_explicit_paths(
         assert command[1:] == ["-version"]
         assert kwargs["timeout"] == 5
         assert not kwargs.get("shell")
-        assert kwargs["stdin"] == subprocess.DEVNULL
 
 
-@pytest.mark.parametrize("failure", ["timeout", "nonzero", "wrong_program"])
+@pytest.mark.parametrize("failure", ["timeout", "unconfirmed_shutdown", "nonzero", "wrong_program"])
 def test_unusable_program_is_not_reported_available(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -103,9 +103,11 @@ def test_unusable_program_is_not_reported_available(
     def run(command, **kwargs):
         if failure == "timeout":
             raise subprocess.TimeoutExpired(command, 5)
+        if failure == "unconfirmed_shutdown":
+            raise ProcessError("The writer supervisor is still stopping its process group")
         return SimpleNamespace(returncode=1 if failure == "nonzero" else 0, stdout="unrelated tool")
 
-    monkeypatch.setattr("ytp.dependencies.subprocess.run", run)
+    monkeypatch.setattr("ytp.dependencies.run_capture", run)
     tools = media_tools(bundle["ffmpeg"], probe=True)
     assert not any(tool.available for tool in tools.values())
     assert all(tool.error for tool in tools.values())

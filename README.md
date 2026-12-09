@@ -4,7 +4,7 @@
 download engine, provides explicit output recipes, and keeps local state to
 resume and repair archives of videos, playlists, and channels.
 
-This is **0.1.0a1**, the first alpha of the Python rewrite. It uses Python 3.15
+This is the **0.1.0a2 development candidate** of the Python rewrite. It uses Python 3.15
 and Astral's uv, Ruff, and ty. The project began with shell and Rust implementations
 in 2024; this repository contains the new implementation.
 
@@ -23,9 +23,11 @@ installs a separate managed engine, including Deno and yt-dlp's JavaScript
 support package. `ytp engine install` prepares it ahead of time. FFmpeg remains
 an external dependency; doctor reports executable paths, versions, and problems.
 
-The executable is **`ytp`**. Source builds currently use the temporary Python
-distribution name `effortless-ytp`; the PyPI release name is not finalized. These
-instructions install from a GitHub source archive. If needed, run
+The executable and candidate Python distribution are **`ytp`**. PyPI publication
+is pending; these instructions install from a GitHub source archive. If an earlier
+source installation is registered as `effortless-ytp`, remove that tool with
+`uv tool uninstall effortless-ytp` before repeating the install command. Existing
+archives and managed engines live separately from the tool installation. If needed, run
 `uv tool update-shell` and reopen the terminal. If an old
 Rust `ytp` is still on PATH, check which executable your shell resolves and remove
 the older install through its original installer.
@@ -78,7 +80,7 @@ alone. Custom output-option variants require their own acquisitions.
 | Playlist URL | Playlist | `--as playlist` |
 | Channel root or `@handle` | Videos, Shorts, and streams | `--as channel` |
 | Channel `/videos`, `/shorts`, or `/streams` | Only that section | `--as channel` expands to the channel |
-| Other supported HTTP(S) URL | One item | `--as playlist` for a generic collection |
+| Other supported HTTP(S) URL | One item | `ytp run` for unrestricted upstream collection behavior |
 
 `get` explicitly runs a one-off job, including for a collection. `archive`
 explicitly creates durable local state, including for a single video. `sync PATH`
@@ -86,6 +88,14 @@ continues an archive at another path; `retry PATH` uses known work without
 refreshing discovery. These are optional controls. Duplicate playlist positions
 remain observations of one item, while acquisition deduplication uses the actual
 media identity.
+
+Persistent collection archives currently require YouTube. A generic URL that
+resolves to one item can still be archived. Generic collection locators are
+rejected because multiple entries can share a webpage URL without providing
+an unambiguous way to reacquire each item.
+Explicit one-off `get --as playlist` can process a generic collection when its
+entries have independent item URLs. A shared collection locator is rejected
+before managed downloads begin.
 
 ```sh
 ytp inspect youtube.com/@CHANNEL --json
@@ -113,6 +123,9 @@ the requested scopes, not proof that every remote item is accessible.
 `compatible` is a codec preference, not a guarantee. Conversion and container
 operations need FFmpeg. Metadata completion never counts as acquired media.
 Live, upcoming, and still-processing streams are deferred until a later sync.
+Confirmed yt-dlp skips under an explicit minimum or maximum size policy are
+reported separately as `policy_excluded`. They neither count as failures nor
+stop later downloads.
 
 ## Engine updates
 
@@ -135,8 +148,12 @@ ytp engine rollback
 Rollback also pins the restored version. Explicit `engine update` refreshes the
 dependency stack; automatic checks avoid reinstalling the same yt-dlp release.
 For current source installations, upgrade YTP itself with
-`uv tool upgrade effortless-ytp --reinstall`; this names the temporary installed
-distribution, not the command.
+`uv tool upgrade ytp --reinstall`.
+
+`engine status` reports saved configuration and generations. `doctor` also
+checks the selected engine locally, without installing, updating, or falling
+back. A fresh managed installation is informational; a missing explicitly
+selected engine or pin makes doctor fail.
 
 ## Existing files and authentication
 
@@ -194,6 +211,7 @@ not update YTP archive state.
 - [Archive state and recovery](docs/archives.md)
 - [Architecture](docs/architecture.md)
 - [Verification and release requirements](docs/verification.md)
+- [Publishing the alpha](docs/releases.md)
 - [Contributing](CONTRIBUTING.md)
 
 ```sh

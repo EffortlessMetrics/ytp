@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.1.0a2 (unreleased candidate)
+
+- Retain POSIX archive, destination, and installer locks through a supervisor
+  until owned writers stop, including after caller SIGTERM or SIGKILL. Bound
+  cleanup after a leader exits with descendants holding its output pipes.
+- Apply owned-process cleanup to managed engine installers and local probes.
+  Preserve an incomplete candidate if writer shutdown cannot yet be confirmed.
+- Commit engine policy and generation pointers together in schema-2 state.
+  Migrate legacy policy on mutation and prevent fallback or background activation
+  from overwriting a later manual decision, including a change back to the same
+  generation or policy.
+- Reject ambiguous generic collection locators before managed acquisition while
+  preserving single-item URLs. Validate all completion-event identities.
+- Record confirmed size-policy exclusions separately, preserve their reasons, skip retries
+  of unchanged variants, and continue unrelated work without a failure stop.
+- Accept recorded source aliases during adoption and validate an explicit
+  ledger before creating state or changing an authentication reference.
+- Make doctor probe the selected engine locally without installing, updating,
+  activating a fallback, or migrating state.
+- Prepare the `ytp` distribution name while retaining the `ytp` command, run
+  native platform checks on pull requests, and add an explicit reviewed-tag
+  trusted-publishing workflow. PyPI ownership and publication remain pending.
 
 - Lead with unquoted channel URLs and query-free short video links. Document
   shell-specific quoting, PowerShell handle syntax, and paths with spaces, and

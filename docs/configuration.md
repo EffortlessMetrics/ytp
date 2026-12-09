@@ -54,8 +54,13 @@ receipt storage. Ancestor project configuration is not implicitly loaded.
 Managed installation disables ambient uv configuration while retaining relevant
 proxy/certificate environment settings.
 
-Engine commands persist explicit pin/channel choices in local `policy.json`;
-that policy overrides TOML defaults. `engine unpin` removes the active pin.
+Engine commands persist explicit pin/channel choices together with the current
+and previous generations in `engine/state.json` (schema 2). These explicit
+choices override TOML defaults; an ordinary install does not freeze those
+defaults. `engine unpin` removes the active pin. Legacy `policy.json` and schema-1
+state are read without mutation and imported on the next successful state write.
+Once schema-2 state exists, it is authoritative; editing the old policy file no
+longer changes engine selection.
 Qualified old generations are retained so active runs keep working. They are
 not automatically garbage-collected in this release.
 
@@ -68,6 +73,9 @@ executable = "/path/to/yt-dlp"
 ```
 
 The system provider checks the executable without updating or replacing it.
+`doctor` probes the selected engine locally and fails if an explicit selection
+cannot run. It does not install, update, activate a fallback, or migrate state.
+`engine status` is a passive inventory and does not claim the executable works.
 Its runtime and JavaScript support remain the external installer's responsibility.
 Explicit plugin directories follow [yt-dlp's plugin
 layout](https://github.com/yt-dlp/yt-dlp#plugins). Ambient plugin discovery is
@@ -115,6 +123,11 @@ across variants. One-off nondefault recipes/options also get distinct filenames.
 Raw `run` preserves the child exit code. Managed `--json` emits one document with
 `schema_version = 1` on stdout; progress goes to stderr. Raw execution inherits
 yt-dlp's streams and rejects managed `--json`.
+
+Doctor also returns `1` for an unusable selected engine or media tool. A default
+managed engine that has never been installed is informational. Size-policy
+exclusions have their own `policy_excluded` count and do not make an otherwise
+successful download run fail.
 
 `--offline` refuses network workflows. Status, audit, configuration, and local
 engine status already operate offline. `--no-history` disables that invocation's

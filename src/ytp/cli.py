@@ -303,7 +303,8 @@ def _print_result(result: Any, machine: bool) -> None:
     if "planned" in result:
         print(
             f"{result['succeeded']} acquired, {result['failed']} failed, "
-            f"{result['deferred']} deferred; {result['planned']} planned."
+            f"{result['deferred']} deferred, "
+            f"{result.get('policy_excluded', 0)} excluded by policy; {result['planned']} planned."
         )
         if result.get("stopped"):
             print(
@@ -516,7 +517,7 @@ def main(argv: list[str] | None = None) -> int:
                         app.manager.set_policy(channel=args.channel)
                         result = app.manager.status()
             case "doctor":
-                engine = app.manager.status()
+                engine = app.manager.health()
                 dependencies = media_tools(settings.ffmpeg_location, probe=True)
                 result = {
                     "ytp": __version__,
@@ -547,14 +548,18 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     result["notes"].append("Correct the explicit download.ffmpeg_location setting.")
                     code = 1
-                if settings.engine_provider == "managed" and not engine.get("current"):
+                health = engine["health"]
+                if health["status"] == "uninstalled":
                     result["notes"].append(
-                        "First get/archive installs the managed engine; "
+                        "The first download installs the managed engine; "
                         "'ytp engine install' does it now."
                     )
+                elif health["status"] == "broken":
+                    code = 1
+                    result["notes"].append(health["error"])
                 if engine.get("last_error"):
                     result["notes"].append(
-                        "Last background update failed; the current engine was retained."
+                        "The last engine operation reported an error; inspect 'ytp engine status'."
                     )
             case "config":
                 result = (

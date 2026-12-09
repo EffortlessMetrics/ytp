@@ -293,10 +293,12 @@ def test_update_timestamp_throttles_workers(
     assert abs(manager.status()["checked_at"] - time.time()) < 10
 
 
-def test_policy_file_is_small_explicit_json(manager: CandidateInstaller) -> None:
+def test_policy_is_part_of_the_generation_decision(manager: CandidateInstaller) -> None:
     manager.set_policy(channel="nightly", pin="2026.12.6.dev1")
-    policy = json.loads((manager.home / "policy.json").read_text())
-    assert policy == {"schema_version": 1, "channel": "nightly", "pin": "2026.12.6.dev1"}
+    state = json.loads(manager.state_path.read_text())
+    assert state["schema"] == 2
+    assert state["policy"] == {"channel": "nightly", "pin": "2026.12.6.dev1"}
+    assert not (manager.home / "policy.json").exists()
 
 
 def test_isolated_worker_cannot_import_an_archive_local_ytp_package(tmp_path: Path) -> None:

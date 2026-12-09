@@ -1,0 +1,311 @@
+"""Owned subprocesses for downloads, installation, diagnostics, and raw jobs."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .common import YTPError, duplicate_lock_descriptors
+
+if TYPE_CHECKING:
+    from .windows_job import WindowsJob
+
+
+class ProcessError(YTPError):
+    """An owned process could not be stopped without releasing live writers."""
+
+
+class ProcessOwner:
+    def __init__(
+        self,
+        process: subprocess.Popen,
+        *,
+        job: WindowsJob | None = None,
+        owner_fd: int | None = None,
+        status_fd: int | None = None,
+    ) -> None:
+        self.process = process
+        self.job = job
+        self.owner_fd = owner_fd
+        self.status_fd = status_fd
+        self.closed = False
+        self._status_buffer = b""
+        self._started = False
+        self._confirmed = False
+        self._startup_error: str | None = None
+        self._stop_deadline: float | None = None
+
+    def _read_status(self, timeout: float = 0) -> None:
+        if self.status_fd is None:
+            return
+        import select
+
+        while select.select([self.status_fd], [], [], timeout)[0]:
+            chunk = os.read(self.status_fd, 8192)
+            if not chunk:
+                os.close(self.status_fd)
+                self.status_fd = None
+                return
+            self._status_buffer += chunk
+            while b"\n" in self._status_buffer:
+                line, self._status_buffer = self._status_buffer.split(b"\n", 1)
+                try:
+                    message = json.loads(line)
+                except ValueError as error:
+                    raise ProcessError("The writer supervisor sent an invalid status") from error
+                if not isinstance(message, dict):
+                    raise ProcessError("The writer supervisor sent an invalid status")
+                if isinstance(message.get("pid"), int):
+                    self._started = True
+                if isinstance(message.get("error"), str):
+                    self._startup_error = message["error"]
+                if "stopping" in message:
+                    grace = float(message["stopping"])
+                    deadline = time.monotonic() + min(3.0, max(0.0, grace)) + 5
+                    if self._stop_deadline is None:
+                        self._stop_deadline = deadline
+                    else:
+                        self._stop_deadline = min(self._stop_deadline, deadline)
+                if message.get("complete") is True:
+                    self._confirmed = True
+            timeout = 0
+
+    def wait_started(self) -> None:
+        deadline = time.monotonic() + 5
+        while not self._started:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OSError("The writer supervisor did not initialize within five seconds")
+            self._read_status(remaining)
+            if self._startup_error is not None:
+                raise OSError(f"Could not start the supervised command: {self._startup_error}")
+            if not self._started and self.status_fd is None:
+                raise OSError("The writer supervisor did not establish process ownership")
+
+    @staticmethod
+    def _unconfirmed() -> ProcessError:
+        return ProcessError(
+            "Writer shutdown could not be confirmed. A running POSIX supervisor "
+            "retains archive and engine locks until its process group stops."
+        )
+
+    def poll(self) -> int | None:
+        self._read_status()
+        result = self.process.poll()
+        if result is not None and self.job is None:
+            self._read_status()
+            if not self._confirmed:
+                raise self._unconfirmed()
+        if (
+            result is None
+            and self._stop_deadline is not None
+            and time.monotonic() >= self._stop_deadline
+        ):
+            raise self._unconfirmed()
+        return result
+
+    def wait(self) -> int:
+        while (result := self.poll()) is None:
+            time.sleep(0.05)
+        return result
+
+    def _request_close(self, grace: float) -> None:
+        if self.closed:
+            return
+        if self.job is not None:
+            try:
+                self.job.close()
+            except OSError as error:
+                # A failed handle close leaves ownership open for a retry. The
+                # caller must not treat this as an ordinary command failure.
+                raise self._unconfirmed() from error
+        if self.owner_fd is not None:
+            try:
+                os.write(self.owner_fd, str(grace).encode())
+            except BrokenPipeError, OSError:
+                pass
+            finally:
+                os.close(self.owner_fd)
+                self.owner_fd = None
+        self.closed = True
+        deadline = time.monotonic() + grace + 5
+        if self._stop_deadline is None:
+            self._stop_deadline = deadline
+        else:
+            self._stop_deadline = min(self._stop_deadline, deadline)
+
+    def _wait_stopped(self) -> None:
+        assert self._stop_deadline is not None
+        try:
+            self.process.wait(timeout=max(0, self._stop_deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as error:
+            raise self._unconfirmed() from error
+        self.poll()
+        if self.status_fd is not None:
+            os.close(self.status_fd)
+            self.status_fd = None
+
+    def close(self) -> None:
+        self._request_close(0)
+        self._wait_stopped()
+
+    def stop(self, grace: float = 3.0) -> None:
+        grace = min(3.0, max(0.0, grace))
+        if os.name == "nt" and self.job is not None and self.process.poll() is None:
+            try:
+                self.process.send_signal(signal.CTRL_BREAK_EVENT)
+            except OSError, ValueError:
+                pass
+            try:
+                self.process.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                pass
+        self._request_close(grace)
+        self._wait_stopped()
+
+    def cancel_reader_io(self, thread_id: int) -> None:
+        if self.job is not None:
+            self.job.cancel_reader_io(thread_id)
+
+
+def _spawn_posix(
+    command: Sequence[str], options: dict[str, Any]
+) -> tuple[subprocess.Popen, ProcessOwner]:
+    leases: tuple[int, ...] = ()
+    owner_read = owner_write = status_read = status_write = -1
+    process = None
+    owner = None
+    try:
+        leases = duplicate_lock_descriptors()
+        owner_read, owner_write = os.pipe()
+        status_read, status_write = os.pipe()
+        guardian = Path(__file__).with_name("_supervise.py").resolve()
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                str(guardian),
+                str(owner_read),
+                str(status_write),
+                ",".join(str(fd) for fd in leases),
+                *command,
+            ],
+            **options,
+            start_new_session=True,
+            close_fds=True,
+            pass_fds=(owner_read, status_write, *leases),
+        )
+        owner = ProcessOwner(process, owner_fd=owner_write, status_fd=status_read)
+        owner_write = status_read = -1
+        os.close(status_write)
+        status_write = -1
+        owner.wait_started()
+        return process, owner
+    except BaseException:
+        try:
+            if owner is not None:
+                owner.close()
+        finally:
+            if process is not None:
+                for pipe in (process.stdin, process.stdout, process.stderr):
+                    if pipe is not None:
+                        pipe.close()
+        raise
+    finally:
+        for descriptor in (owner_read, owner_write, status_read, status_write, *leases):
+            if descriptor >= 0:
+                os.close(descriptor)
+
+
+def spawn_owned(
+    command: Sequence[str], options: dict[str, Any]
+) -> tuple[subprocess.Popen, ProcessOwner]:
+    """Start only after platform ownership and POSIX lock leases are established."""
+    if os.name != "nt":
+        return _spawn_posix(command, options)
+    from .windows_job import CREATE_SUSPENDED, WindowsJob
+
+    job = WindowsJob()
+    process = None
+    try:
+        process = subprocess.Popen(
+            list(command),
+            **options,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
+        )
+        job.assign_and_resume(process.pid)
+        return process, ProcessOwner(process, job=job)
+    except BaseException:
+        cleanup_error = None
+        try:
+            job.close()
+        except OSError as error:
+            cleanup_error = error
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired as error:
+                raise ProcessOwner._unconfirmed() from error
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+        if cleanup_error is not None:
+            raise ProcessOwner._unconfirmed() from cleanup_error
+        raise
+
+
+def run_capture(
+    command: Sequence[str],
+    *,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Capture a bounded command while retaining ownership of its descendants."""
+    deadline = time.monotonic() + max(0.1, timeout)
+    process, owner = spawn_owned(
+        command,
+        {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": env,
+            "cwd": cwd,
+        },
+    )
+    try:
+        while True:
+            if owner.poll() is not None:
+                owner.close()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                owner.stop()
+                stdout, stderr = process.communicate(timeout=5)
+                raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.1, remaining))
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        owner.stop()
+        raise
+    finally:
+        owner.close()
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
