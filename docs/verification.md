@@ -5,7 +5,68 @@ failure recovery, and actual yt-dlp integration against controlled media.
 Successful local tests do not establish that a particular remote service,
 account, browser profile, or filesystem will behave identically.
 
-## Development follow-up, December 10, 2026
+## Workflow and archive naming, December 10, 2026
+
+The unreleased workflow improvements in
+[PR #11](https://github.com/EffortlessMetrics/ytp/pull/11) were merged as
+[`407e20d`](https://github.com/EffortlessMetrics/ytp/commit/407e20d8d82f0e2be1063ca74a300fad1a61a965a9508ec02d947d09f5465741),
+with the identical tree to the reviewed candidate
+[`dbff557`](https://github.com/EffortlessMetrics/ytp/commit/dbff55745462f4d208d5f1d454cd039971c50a22d54d704ec4c1e5cf920d5136).
+These changes are not part of the published `0.1.0a5` package.
+
+The [candidate's native Verify run](https://github.com/EffortlessMetrics/ytp/actions/runs/48568026226)
+passed with Python 3.15.2:
+
+| Platform | Passed | Skipped |
+| --- | ---: | ---: |
+| Linux | 844 | 6 |
+| macOS | 844 | 6 |
+| Windows | 813 | 37 |
+
+Skips are platform-specific. All six native Windows process-ownership tests ran.
+Actual managed-engine bootstrap and package builds passed on every platform;
+the quality job passed workflow validation, Ruff, formatting, ty, CI selection,
+and isolated wheel installation.
+
+The additional regressions establish these behaviors:
+
+- New YouTube archive acquisitions resolve a missing upload date before binding
+  their destination. Existing, adopted, and interrupted paths remain stable.
+  Failed metadata preparation leaves a new item unbound and retryable; a
+  conflicting item identity stops preparation. An actual yt-dlp acquisition
+  against generated localhost media, with controlled date metadata, verified
+  the dated output, repeat-sync reuse, and local audit.
+- Known live, upcoming, and still-processing observations do not occupy the
+  acquisition limit. A later metadata check can defer an item, retain that
+  observation, and advance to ready work. Independent review caught and corrected
+  an initial path where an unbound live item repeatedly blocked the first slot.
+- Existing-archive plans combine saved state and fresh observations without
+  writing archive state or binding destinations. Selection agrees with the
+  equivalent import/recovery path. Pending adoption or repair recovery remains
+  explicitly unknown; a stopped source circuit prevents projected attempts.
+- Status separates enumeration from acquisition runs, and acquired variants from
+  pending or deferred items without acquisition records. Missing or damaged
+  artifact details retain their recipe identity. Large or malformed historical
+  summaries cannot hide current counts; invalid preparation diagnostics are
+  reported without crashing the human renderer.
+- Human doctor, engine status, and plan output describe readiness and next steps.
+  Foreground engine phases appear on stderr; JSON stdout remains a single
+  envelope and background installation stays silent.
+
+A fresh wheel installed outside the checkout also passed human and JSON doctor,
+engine status, archive status, offline projection, and installed-supervisor
+execution. Those read-only checks preserved archive bytes and created no managed
+engine or application data. Documentation review parsed 54 command examples and
+four TOML examples and checked 49 repository links without executing source
+operations.
+
+The [source-revision document](source-revisions.md) is a reviewed design, not an
+implemented capture or remote-edit detection feature. Its ownership, old-writer,
+interruption, and source-change cases remain implementation acceptance criteria.
+The tests above use synthetic state and controlled local media; they add no live
+channel or personal-account qualification.
+
+## Recovery and CI follow-up, December 10, 2026
 
 The unreleased development tree includes the recovery and developer-workflow
 fixes in [PR #9](https://github.com/EffortlessMetrics/ytp/pull/9). They are not part
