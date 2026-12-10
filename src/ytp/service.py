@@ -400,6 +400,7 @@ class Application:
         if (
             not isinstance(manifest, dict)
             or not isinstance(manifest.get("source_url"), str)
+            or not isinstance(manifest.get("source_kind"), str)
             or manifest.get("source_kind")
             not in {"auto", "video", "playlist", "channel", "section"}
         ):
