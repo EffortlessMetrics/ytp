@@ -35,10 +35,17 @@ def test_json_directory_has_actionable_error(tmp_path):
         read_json(tmp_path)
 
 
-@pytest.mark.parametrize("payload", [b"{", b"\xff", b"[" * 100000 + b"0" + b"]" * 100000])
+@pytest.mark.parametrize("payload", [b"{", b"\xff", None], ids=["syntax", "utf8", "nesting_limit"])
 def test_invalid_json_keeps_diagnostic_and_closes_descriptor(tmp_path, monkeypatch, payload):
     path = tmp_path / "state.json"
-    path.write_bytes(payload)
+    path.write_bytes(payload if payload is not None else b"{}")
+    if payload is None:
+        # Parser nesting limits differ by runtime build and available stack.
+        # Inject that boundary without requiring valid JSON to fail everywhere.
+        def exhausted_nesting(_stream):
+            raise RecursionError("JSON nesting exhausted the parser's recursion budget")
+
+        monkeypatch.setattr(common.json, "load", exhausted_nesting)
     original_open = os.open
     descriptors = []
 
