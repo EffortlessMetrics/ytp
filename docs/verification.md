@@ -1,6 +1,6 @@
 # Verification
 
-YTP `0.1.0a4` is an alpha. Its tests cover local behavior,
+YTP `0.1.0a5` is an alpha. Its tests cover local behavior,
 failure recovery, and actual yt-dlp integration against controlled media.
 Successful local tests do not establish that a particular remote service,
 account, browser profile, or filesystem will behave identically.
@@ -187,6 +187,39 @@ inventory and read-only health checks remain available.
 
 These checks use local files, synthetic state, and localhost integration. They do
 not add live-media or personal-account qualification to the observations above.
+
+## CLI and recovery follow-up, December 9, 2026
+
+The `0.1.0a5` review reproduced configuration lookup failing on the very files
+that needed repair, and managed argument errors escaping the documented JSON
+contract. CLI subprocess tests check missing arguments, invalid options, nested
+commands, passthrough separation, and preserved help/version behavior. Additional
+fixtures check interruption output and batch continuation after filesystem or
+database failures, without suppressing unexpected programming errors.
+
+Offline retry previews use stored observations without discovery or engine
+startup. They preserve archive bytes and application state, including when
+projecting interrupted acquisitions under the archive lock. Registry failures
+retain completed archive results and the damaged registry's bytes; configured
+archive roots can find existing manifests, while explicit `--all` reports an
+invalid inventory.
+
+Adoption tests cover both existing and replacement FIFOs at sidecar and ledger
+read boundaries. Manifest validation rejects malformed stored intent before
+workflow code can mutate it or produce an uncaught type error. Restoring an
+unknown item reports an error and preserves archive state. Malformed repair
+journal objects report the expected archive error before recovery writes.
+
+The engine installation budget tests use production build/update paths with a
+deterministic subprocess clock. Exhausted-budget cases preserve the previous
+selection; the adequate-budget control activates a validated candidate. This
+checks deadline propagation separately from actual platform engine bootstrap.
+Contributor setup was also exercised with a synthetic ambient configuration:
+selecting only a data directory inherited that configuration, while the revised
+explicit configuration and data paths remained isolated and ignored by Git.
+
+These fixtures add local recovery and developer-workflow evidence. They do not
+extend the live-service or personal-account qualification above.
 
 ## Qualification boundaries
 

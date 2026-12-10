@@ -8,7 +8,7 @@ import shutil
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 from ytp import __version__
 from ytp.archive import Archive
@@ -142,8 +142,9 @@ def _continuation_options(child: argparse.ArgumentParser) -> None:
     )
 
 
-def parser(*, automatic: bool = False) -> argparse.ArgumentParser:
-    root = argparse.ArgumentParser(
+def parser(*, automatic: bool = False, json_errors: bool = False) -> argparse.ArgumentParser:
+    parser_class = _JsonParser if json_errors else _Parser
+    root = parser_class(
         prog="ytp",
         allow_abbrev=False,
         usage="ytp [OPTIONS] URL\n       ytp [OPTIONS]\n       ytp COMMAND [OPTIONS]",
@@ -187,7 +188,7 @@ def parser(*, automatic: bool = False) -> argparse.ArgumentParser:
         root.set_defaults(command="auto")
         return root
 
-    commands = root.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    commands = root.add_subparsers(dest="command", required=True, parser_class=parser_class)
 
     def command(name: str, help_text: str) -> argparse.ArgumentParser:
         child = commands.add_parser(name, help=help_text, description=help_text)
@@ -246,7 +247,7 @@ def parser(*, automatic: bool = False) -> argparse.ArgumentParser:
         child.add_argument("--path", type=Path, default=Path("."))
 
     child = command("engine", "Install, update, pin, or roll back the yt-dlp engine")
-    sub = child.add_subparsers(dest="action", required=True, parser_class=_Parser)
+    sub = child.add_subparsers(dest="action", required=True, parser_class=parser_class)
     for action in ("status", "install", "update", "rollback", "pin", "unpin", "channel"):
         action_parser = sub.add_parser(action)
         _common(action_parser, child=True)
@@ -260,7 +261,7 @@ def parser(*, automatic: bool = False) -> argparse.ArgumentParser:
     child.add_argument("action", choices=("path", "init", "show"), default="show", nargs="?")
 
     child = command("auth", "Manage references to browser or exported cookies")
-    sub = child.add_subparsers(dest="action", required=True, parser_class=_Parser)
+    sub = child.add_subparsers(dest="action", required=True, parser_class=parser_class)
     for action in ("list", "set", "remove"):
         action_parser = sub.add_parser(action)
         _common(action_parser, child=True)
@@ -288,6 +289,11 @@ class _Parser(argparse.ArgumentParser):
     def __init__(self, *args: Any, **kwargs: Any):
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
+
+
+class _JsonParser(_Parser):
+    def error(self, message: str) -> Never:
+        raise YTPError(message)
 
 
 def _print_result(result: Any, machine: bool) -> None:
@@ -370,17 +376,25 @@ def main(argv: list[str] | None = None) -> int:
         parser(automatic=True).print_help()
         return 0
     arguments, passthrough = _split_passthrough(arguments)
-    cli = parser(automatic=_automatic_invocation(arguments))
-    args = cli.parse_args(arguments)
-    if passthrough and args.command not in {"auto", "get", "archive", "sync", "retry", "run"}:
-        cli.error(
-            "arguments after -- are supported with a source, get, archive, sync, retry, and run"
-        )
+    # The native argument vector cannot enable the wrapper's output mode.
+    cli = parser(automatic=_automatic_invocation(arguments), json_errors="--json" in arguments)
     try:
-        # Initializing an explicitly named missing config is the sole exception
-        # to fail-closed explicit config lookup.
-        if args.command == "config" and args.action == "init":
+        args = cli.parse_args(arguments)
+        if passthrough and args.command not in {"auto", "get", "archive", "sync", "retry", "run"}:
+            cli.error(
+                "arguments after -- are supported with a source, get, archive, sync, retry, and run"
+            )
+    except YTPError as error:
+        print(json.dumps({"schema_version": 1, "error": redact(str(error))}, ensure_ascii=False))
+        return 2
+    try:
+        # Locating or initializing a config must remain available while its
+        # contents are missing or invalid. Consumers still validate settings.
+        if args.command == "config" and args.action in {"path", "init"}:
             path = (args.config or config_path()).expanduser().resolve()
+            if args.action == "path":
+                _print_result(str(path), bool(args.json))
+                return 0
             path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 with path.open("x", encoding="utf-8", newline="\n") as file:
@@ -448,10 +462,10 @@ def main(argv: list[str] | None = None) -> int:
                             discover=args.command != "retry",
                             extra_args=passthrough,
                         )
-                    except YTPError as error:
+                    except (YTPError, OSError) as error:
                         if not args.all:
                             raise
-                        outcome = {"archive": str(path), "failed": 1, "error": str(error)}
+                        outcome = {"archive": str(path), "failed": 1, "error": redact(str(error))}
                     outcomes.append(outcome)
                     if _has_failure(outcome):
                         code = 1
@@ -469,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
                     except (YTPError, OSError) as error:
                         if not args.all:
                             raise
-                        result.append({"archive": str(path), "error": str(error)})
+                        result.append({"archive": str(path), "error": redact(str(error))})
                         code = 1
                 if not args.all:
                     result = result[0]
@@ -572,17 +586,12 @@ def main(argv: list[str] | None = None) -> int:
                         "The last engine operation reported an error; inspect 'ytp engine status'."
                     )
             case "config":
-                result = (
-                    str(settings.config_file)
-                    if args.action == "path"
-                    else {
-                        **asdict(settings),
-                        "auth": {
-                            name: list(profile)
-                            for name, profile in settings.auth_profiles().items()
-                        },
-                    }
-                )
+                result = {
+                    **asdict(settings),
+                    "auth": {
+                        name: list(profile) for name, profile in settings.auth_profiles().items()
+                    },
+                }
             case "auth":
                 match args.action:
                     case "list":
@@ -641,10 +650,11 @@ def main(argv: list[str] | None = None) -> int:
         _print_result(result, bool(args.json))
         return code
     except KeyboardInterrupt:
-        print(
-            "Interrupted. Partial files and archive work are retained for the next run.",
-            file=sys.stderr,
-        )
+        message = "Interrupted. Partial files and archive work are retained for the next run."
+        if args.json:
+            print(json.dumps({"schema_version": 1, "error": message}, ensure_ascii=False))
+        else:
+            print(message, file=sys.stderr)
         return 130
     except (YTPError, OSError) as error:
         message = redact(str(error))

@@ -5,7 +5,7 @@ selection, transfer, and post-processing. YTP owns explicit user intent, engine
 selection, persistent work state, and the evidence needed to resume or repair an
 archive.
 
-This document describes the implementation in `0.1.0a4`. The Python package is an
+This document describes the implementation in `0.1.0a5`. The Python package is an
 application; its internal classes are not a stable public Python API.
 
 ## Components and ownership
@@ -89,6 +89,11 @@ It installs yt-dlp, its default dependency set including EJS, and Deno, then
 checks local startup and required CLI capabilities. A ready manifest records
 the observed versions and interpreter location. Only then does an atomic state
 replacement select the generation for new jobs.
+
+Package installation and the subsequent metadata, capability, and runtime probes
+share one installation deadline. A probe cannot start after that budget is
+exhausted; a validation timeout preserves the previous selection and cleans only
+an unfinished candidate after owned subprocess shutdown has been confirmed.
 
 Python installations used by these environments live under YTP's engine home.
 Their lifetime does not depend on the application's own uv tool environment.

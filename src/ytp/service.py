@@ -348,17 +348,35 @@ class Application:
                 "Use individual item URLs for other sites, or `ytp run` for the collection."
             )
 
+    def _read_registry(self) -> dict:
+        path = self.settings.data_dir / "archives.json"
+        registry = read_json(path, {})
+        if not isinstance(registry, dict) or any(
+            not isinstance(key, str) or not key or "\0" in key or not Path(key).is_absolute()
+            for key in registry
+        ):
+            raise YTPError(f"Invalid archive registry in {path}: expected absolute archive paths")
+        return registry
+
     def _register(self, archive: Archive) -> None:
-        with FileLock(self.settings.data_dir / "archives.lock"):
-            registry = read_json(self.settings.data_dir / "archives.json", {})
-            registry[str(archive.root)] = {
-                "source_id": archive.manifest.get("source_id"),
-                "source_url": archive.manifest["source_url"],
-            }
-            atomic_json(self.settings.data_dir / "archives.json", registry)
+        # The archive owns its state. Failure to update the advisory inventory
+        # must not replace a completed result or overwrite a damaged registry.
+        try:
+            with FileLock(self.settings.data_dir / "archives.lock"):
+                registry = self._read_registry()
+                registry[str(archive.root)] = {
+                    "source_id": archive.manifest.get("source_id"),
+                    "source_url": archive.manifest["source_url"],
+                }
+                atomic_json(self.settings.data_dir / "archives.json", registry)
+        except (OSError, YTPError) as error:
+            self.progress(
+                f"Archive work is saved at {archive.root}, but it could not be registered "
+                f"for --all: {error}. Use 'ytp sync PATH' to continue this archive."
+            )
 
     def registered_archives(self) -> list[Path]:
-        return [Path(path) for path in read_json(self.settings.data_dir / "archives.json", {})]
+        return [Path(path) for path in self._read_registry()]
 
     def _destination(self, discovery: Discovery) -> Path:
         if self.settings.archive_root is None:
@@ -425,7 +443,14 @@ class Application:
         base = self.settings.archive_root.expanduser().resolve()
         # Registration is only a hint: an interrupted first run can have a valid
         # archive manifest before its registry entry was written.
-        candidates = self.registered_archives() + [
+        try:
+            registered = self.registered_archives()
+        except (OSError, YTPError) as error:
+            self.progress(
+                f"Cannot read the archive registry; checking manifests in {base}: {error}"
+            )
+            registered = []
+        candidates = registered + [
             marker.parent.parent for marker in base.glob("*/.ytp/archive.json")
         ]
         for candidate in dict.fromkeys(candidates):
@@ -511,13 +536,23 @@ class Application:
                 "discovery": asdict(discovery),
             }
             if archive is not None:
-                _, variant, _ = self._archive_recipe(archive, recipe, extra_args, persist=False)
-                work = archive.plan(variant, retry=retry, repair=repair, persist=False)
-                result.update(
-                    archive=str(archive.root),
-                    variant=variant,
-                    known_work=work[:limit] if limit is not None else work,
-                )
+                with archive.lock():
+                    base, variant, _ = self._archive_recipe(
+                        archive, recipe, extra_args, persist=False
+                    )
+                    work = archive.plan(
+                        variant,
+                        retry=retry,
+                        repair=repair,
+                        persist=False,
+                        include_interrupted=True,
+                    )
+                    result.update(
+                        archive=str(archive.root),
+                        recipe=base,
+                        variant=variant,
+                        known_work=work[:limit] if limit is not None else work,
+                    )
             return result
         if archive is None:
             if not discovery.items:
@@ -660,7 +695,8 @@ class Application:
         extra_args: tuple[str, ...] = (),
     ) -> dict:
         validate_extra_args(extra_args)
-        self._online()
+        if discover or not plan:
+            self._online()
         archive = Archive.open(path)
         self._validate_archive_source(self._saved_source(archive))
         with archive.lock():
@@ -683,9 +719,13 @@ class Application:
                     "variant": variant,
                     "retry": retry,
                     "repair": repair,
-                    "known_work": archive.plan(variant, retry=retry, repair=repair, persist=False)[
-                        :limit
-                    ],
+                    "known_work": archive.plan(
+                        variant,
+                        retry=retry,
+                        repair=repair,
+                        persist=False,
+                        include_interrupted=True,
+                    )[:limit],
                     "discovery": asdict(discovery) if discovery else None,
                 }
             result = self._sync_archive(

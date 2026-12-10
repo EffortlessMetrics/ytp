@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import uuid
 from collections import Counter
@@ -183,6 +184,56 @@ class ArchiveError(YTPError):
     """An archive could not be used without risking its existing state."""
 
 
+def _validate_manifest(manifest: Any) -> dict[str, Any]:
+    """Reject unusable saved intent before any workflow can mutate the archive."""
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != SCHEMA_VERSION:
+        raise ArchiveError("Unsupported archive manifest schema; use a compatible YTP version")
+    for field in ("archive_id", "source_url", "recipe"):
+        if not isinstance(manifest.get(field), str) or not manifest[field]:
+            raise ArchiveError(f"Archive manifest {field} must be a nonempty string")
+    source_kind = manifest.get("source_kind")
+    if not isinstance(source_kind, str) or source_kind not in {
+        "auto",
+        "video",
+        "playlist",
+        "channel",
+        "section",
+    }:
+        raise ArchiveError("Archive manifest source_kind is invalid")
+    if manifest.get("source_id") is not None and not isinstance(manifest["source_id"], str):
+        raise ArchiveError("Archive manifest source_id must be a string or null")
+    if manifest.get("auth_profile") is not None and (
+        not isinstance(manifest["auth_profile"], str) or not manifest["auth_profile"]
+    ):
+        raise ArchiveError("Archive manifest auth_profile must be a nonempty string or null")
+    if "pending_adoption" in manifest and not isinstance(manifest["pending_adoption"], bool):
+        raise ArchiveError("Archive manifest pending_adoption must be a boolean")
+    for field in ("source_aliases", "adoption_item_keys"):
+        value = manifest.get(field)
+        if (
+            field in manifest
+            and not (field == "adoption_item_keys" and value is None)
+            and (
+                not isinstance(value, list)
+                or not all(isinstance(item, str) and item for item in value)
+            )
+        ):
+            raise ArchiveError(f"Archive manifest {field} must be a list of nonempty strings")
+    if "recipe_options" in manifest:
+        options = manifest["recipe_options"]
+        if not isinstance(options, dict) or not all(
+            isinstance(recipe, str)
+            and recipe
+            and isinstance(arguments, list)
+            and all(isinstance(argument, str) for argument in arguments)
+            for recipe, arguments in options.items()
+        ):
+            raise ArchiveError("Archive manifest recipe_options must map recipes to argument lists")
+    if "variants" in manifest and not isinstance(manifest["variants"], dict):
+        raise ArchiveError("Archive manifest variants must be an object")
+    return manifest
+
+
 @dataclass(frozen=True)
 class AdoptionLedger:
     """A completely read ledger, prepared before an application creates state."""
@@ -197,17 +248,26 @@ class AdoptionLedger:
         invalid = 0
         try:
             ledger_path = ledger_path.resolve()
-            with ledger_path.open(encoding="utf-8-sig") as stream:
-                for line in stream:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    parts = line.split(maxsplit=1)
-                    if len(parts) != 2 or not parts[0] or not parts[1]:
-                        invalid += 1
-                        continue
-                    extractor, media_id = parts[0].lower(), parts[1]
-                    entries.append((f"{extractor}:{media_id}", extractor, media_id))
+            if not ledger_path.is_file():
+                raise OSError("Adoption ledger is not a regular file")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+            descriptor = os.open(ledger_path, flags)
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise OSError("Adoption ledger is not a regular file")
+                with os.fdopen(descriptor, encoding="utf-8-sig", closefd=False) as stream:
+                    for line in stream:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        parts = line.split(maxsplit=1)
+                        if len(parts) != 2 or not parts[0] or not parts[1]:
+                            invalid += 1
+                            continue
+                        extractor, media_id = parts[0].lower(), parts[1]
+                        entries.append((f"{extractor}:{media_id}", extractor, media_id))
+            finally:
+                os.close(descriptor)
         except (OSError, UnicodeError) as exc:
             raise ArchiveError(f"Cannot read adoption ledger: {ledger_path}") from exc
         return cls(tuple(entries), invalid)
@@ -319,13 +379,7 @@ class Archive:
             self.manifest: dict[str, Any] = json.loads(self.manifest_path.read_text("utf-8"))
         except (OSError, ValueError) as exc:
             raise ArchiveError(f"Cannot read archive manifest: {exc}") from exc
-        if (
-            not isinstance(self.manifest, dict)
-            or self.manifest.get("schema_version") != SCHEMA_VERSION
-        ):
-            raise ArchiveError("Unsupported archive schema; use a compatible YTP version")
-        if not all(self.manifest.get(key) for key in ("archive_id", "source_url", "recipe")):
-            raise ArchiveError("Archive manifest is missing required identity fields")
+        _validate_manifest(self.manifest)
         if not self.database_path.is_file():
             raise ArchiveError(
                 "Archive state database is missing; existing files were left unchanged"
@@ -353,7 +407,12 @@ class Archive:
         adoption_item_keys: set[str] | None = None,
     ) -> Archive:
         root = Path(root).expanduser().resolve()
-        if not source_url or not recipe:
+        if (
+            not isinstance(source_url, str)
+            or not source_url
+            or not isinstance(recipe, str)
+            or not recipe
+        ):
             raise ArchiveError("An archive requires a source URL and recipe")
         if not isinstance(pending_adoption, bool):
             raise ArchiveError("Pending adoption must be a boolean")
@@ -369,6 +428,25 @@ class Archive:
             or not all(isinstance(key, str) and key for key in adoption_item_keys)
         ):
             raise ArchiveError("Initial adoption identities must be a set of nonempty strings")
+        manifest: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "archive_id": str(uuid.uuid4()),
+            "created_at": _now(),
+            "source_url": source_url,
+            "source_kind": source_kind,
+            "source_id": source_id,
+            "recipe": recipe,
+            "layout": "year",
+        }
+        if pending_adoption:
+            manifest["pending_adoption"] = True
+        if adoption_item_keys is not None:
+            manifest["adoption_item_keys"] = sorted(adoption_item_keys)
+        if auth_profile is not None:
+            manifest["auth_profile"] = auth_profile
+        if recipe_options is not None:
+            manifest["recipe_options"] = {recipe_base(recipe): list(recipe_options)}
+        _validate_manifest(manifest)
         marker = root / ".ytp" / "archive.json"
         if marker.exists():
             archive = cls(root)
@@ -392,24 +470,6 @@ class Archive:
                     db.executescript(_SCHEMA)
             except sqlite3.DatabaseError as exc:
                 raise ArchiveError("Cannot initialize the archive database") from exc
-            manifest: dict[str, Any] = {
-                "schema_version": SCHEMA_VERSION,
-                "archive_id": str(uuid.uuid4()),
-                "created_at": _now(),
-                "source_url": source_url,
-                "source_kind": source_kind,
-                "source_id": source_id,
-                "recipe": recipe,
-                "layout": "year",
-            }
-            if pending_adoption:
-                manifest["pending_adoption"] = True
-            if adoption_item_keys is not None:
-                manifest["adoption_item_keys"] = sorted(adoption_item_keys)
-            if auth_profile is not None:
-                manifest["auth_profile"] = auth_profile
-            if recipe_options is not None:
-                manifest["recipe_options"] = {recipe_base(recipe): list(recipe_options)}
             # The first recognizable marker includes the intent needed to resume
             # an interruption before adoption or the first acquisition begins.
             atomic_json(marker, manifest)
@@ -440,12 +500,9 @@ class Archive:
             current = json.loads(self.manifest_path.read_text("utf-8"))
         except (OSError, ValueError) as exc:
             raise ArchiveError("Cannot refresh the archive manifest") from exc
-        if not isinstance(current, dict) or current.get("schema_version") != SCHEMA_VERSION:
-            raise ArchiveError("Unsupported archive manifest schema")
+        _validate_manifest(current)
         if current.get("archive_id") != self.manifest["archive_id"]:
             raise ArchiveError("Archive identity changed after it was opened")
-        if not current.get("source_url") or not current.get("recipe"):
-            raise ArchiveError("Archive manifest is missing required source or recipe")
         self.manifest = current
 
     @contextmanager
@@ -621,15 +678,23 @@ class Archive:
         retry: bool = False,
         repair: bool = False,
         persist: bool = True,
+        include_interrupted: bool = False,
     ) -> list[dict[str, Any]]:
         """Select work and persist stable destinations before any downloader runs.
 
         Deleted files are not silently downloaded again: restoring a completed
         acquisition requires ``repair=True``. Failed attempts require ``retry``.
+        Read-only previews can include running rows as interrupted work after
+        taking the archive lock, without rewriting their history or repair journals.
         """
+        if include_interrupted and persist:
+            raise ArchiveError("Including interrupted work requires a read-only plan")
         recipe = recipe or self.manifest["recipe"]
         planned = []
-        with self.lock() if persist else nullcontext(), self._connection(write=persist) as db:
+        with (
+            self.lock() if persist or include_interrupted else nullcontext(),
+            self._connection(write=persist) as db,
+        ):
             media = db.execute(
                 "SELECT * FROM media WHERE item_key NOT IN (SELECT item_key FROM exclusions) "
                 "ORDER BY first_seen, item_key"
@@ -650,6 +715,8 @@ class Archive:
                             "acquired_at": None,
                         }
                 state = acquisition["status"]
+                if include_interrupted and state == "running":
+                    state = "pending"
                 repair_needed = bool(acquisition["acquired_at"]) and not self._required_present(
                     db, row["item_key"], recipe
                 )
@@ -1009,6 +1076,8 @@ class Archive:
                 raise ArchiveError("Repair journal must not be a symbolic link")
             try:
                 journal = json.loads(path.read_text("utf-8"))
+                if not isinstance(journal, dict):
+                    raise ValueError("Repair journal is not an object")
                 self._resume_repair(path, journal)
             except (ValueError, KeyError, TypeError) as exc:
                 raise ArchiveError(f"Invalid repair journal: {path.name}") from exc
@@ -1091,6 +1160,8 @@ class Archive:
 
     def restore(self, key: str) -> None:
         with self.lock(), self._connection(write=True) as db:
+            if not db.execute("SELECT 1 FROM media WHERE item_key=?", (key,)).fetchone():
+                raise ArchiveError(f"Unknown archive item: {key}")
             db.execute("DELETE FROM exclusions WHERE item_key=?", (key,))
 
     def status(self) -> dict[str, Any]:
@@ -1393,6 +1464,7 @@ class Archive:
                 "An explicit ledger cannot be supplied when ledger import is disabled"
             )
         adopted, metadata_only, invalid, ledger_invalid = 0, 0, 0, 0
+        errors: list[dict[str, str]] = []
         eligible = frozenset(item_keys) if item_keys is not None else None
         ledger_entries: list[tuple[str, str, str]] = []
         if include_ledger:
@@ -1427,11 +1499,7 @@ class Archive:
                     relative = self._relative(sidecar)
                     if belongs_to_nested_archive((self.root / relative).parent):
                         continue
-                    if sidecar.stat().st_size > 16 * 1024 * 1024:
-                        raise ValueError("Metadata sidecar is too large")
-                    info = json.loads(sidecar.read_text("utf-8"))
-                    if not isinstance(info, dict):
-                        raise ValueError("Metadata is not an object")
+                    info = _validate_existing_sidecar(sidecar, {})
                     item = _clean_item(info)
                     if eligible is not None and item_key(item) not in eligible:
                         continue
@@ -1482,8 +1550,23 @@ class Archive:
                         adopted += 1
                     else:
                         invalid += 1
-                except OSError, ValueError, TypeError, ArchiveError:
+                        errors.append(
+                            {
+                                "path": sidecar.relative_to(self.root).as_posix(),
+                                "error": (
+                                    recorded["error_message"]
+                                    or "Could not satisfy the selected recipe"
+                                )[:4096],
+                            }
+                        )
+                except (OSError, ValueError, TypeError, ArchiveError, MetadataError) as exc:
                     invalid += 1
+                    errors.append(
+                        {
+                            "path": sidecar.relative_to(self.root).as_posix(),
+                            "error": redact(str(exc))[:4096],
+                        }
+                    )
             if ledger_entries:
                 with self._connection(write=True) as db:
                     db.executemany(
@@ -1493,6 +1576,7 @@ class Archive:
             "adopted": adopted,
             "metadata_only": metadata_only,
             "invalid": invalid,
+            "errors": errors,
             "ledger_invalid": ledger_invalid,
             "legacy_ledger": self.status()["legacy_ledger"],
         }

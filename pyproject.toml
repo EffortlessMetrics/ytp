@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "ytpx"
-version = "0.1.0a4"
+version = "0.1.0a5"
 description = "A practical manager for yt-dlp downloads, engines, and resumable archives"
 readme = "README.md"
 requires-python = ">=3.15"

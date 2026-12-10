@@ -1,9 +1,10 @@
 # Configuration
 
-YTP starts with defaults. `config path` reports the TOML path, `config init`
-creates a commented file without overwriting one, and `config show` reports
-resolved settings. Explicitly requested missing files, unknown settings, and
-invalid types are errors.
+YTP starts with defaults. `config path` reports the selected TOML path without
+reading its contents, so it remains available when a file is missing or invalid.
+`config init` creates a commented file without overwriting one, and `config show`
+reports resolved settings. Commands that use settings reject explicitly requested
+missing files, unknown settings, and invalid types.
 
 ```toml
 schema_version = 1
@@ -202,8 +203,11 @@ across variants. One-off nondefault recipes/options also get distinct filenames.
 | `130` | User interruption |
 
 Raw `run` preserves the child exit code. Managed `--json` emits one document with
-`schema_version = 1` on stdout; progress goes to stderr. Raw execution inherits
-yt-dlp's streams and rejects managed `--json`.
+`schema_version = 1` on stdout; progress goes to stderr. Argument errors and
+user interruption use the same `error` envelope, with exit codes `2` and `130`
+respectively. Explicit `--help` and `--version` keep their normal text output.
+Only a wrapper `--json` selects this mode; a native argument after `--` does not.
+Raw execution inherits yt-dlp's streams and rejects managed `--json`.
 
 Doctor also returns `1` for an unusable selected engine or an unusable media tool
 at an explicit `download.ffmpeg_location`. Without an explicit media-tool
@@ -212,8 +216,13 @@ managed engine that has never been installed is also informational. Size-policy
 exclusions have their own `policy_excluded` count and do not make an otherwise
 successful download run fail.
 
-`--offline` refuses network workflows. Status, audit, configuration, and local
-engine status already operate offline. `--no-history` disables that invocation's
+`--offline` refuses network workflows. `retry PATH --plan --offline` previews
+stored work without discovery or engine installation; ordinary `sync --plan`
+may still contact the source. Status, audit, configuration, and local engine
+status already operate offline. `sync --all` and `retry --all` report an
+inaccessible or corrupt archive and continue with later registered archives;
+expected local failures return exit code `1`, and shared circuit stops still
+end the batch. `--no-history` disables that invocation's
 optional receipt. The last 20 compact receipts are retained by default, without
 raw stderr, cookie contents, full argument vectors, or format URLs. Redaction is
 best-effort. Archives contain source URLs, metadata, titles, and local paths;
