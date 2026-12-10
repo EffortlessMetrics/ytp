@@ -5,6 +5,58 @@ failure recovery, and actual yt-dlp integration against controlled media.
 Successful local tests do not establish that a particular remote service,
 account, browser profile, or filesystem will behave identically.
 
+## Development follow-up, December 10, 2026
+
+The unreleased development tree includes the recovery and developer-workflow
+fixes in [PR #9](https://github.com/EffortlessMetrics/ytp/pull/9). They are not part
+of the published `0.1.0a5` package. The PR was merged as
+[`f501214`](https://github.com/EffortlessMetrics/ytp/commit/f501214356dcdcd4dc67cd91b5173e0f3664e5295eb25ebc59b461dccc8e1e14),
+with the same tree as the reviewed and tested candidate.
+
+The [final candidate's Verify run](https://github.com/EffortlessMetrics/ytp/actions/runs/48529670121)
+passed with Python 3.15.2 on each native platform:
+
+| Platform | Passed | Skipped |
+| --- | ---: | ---: |
+| Linux | 790 | 6 |
+| macOS | 790 | 6 |
+| Windows | 759 | 37 |
+
+Skips reflect platform-specific fixtures. All six native Windows process-ownership
+cases ran. Managed-engine bootstrap, package construction, and the quality job
+also passed. A fresh wheel installed outside the checkout passed status exclusion
+listing, doctor, private updater entry-point loading, installed-supervisor
+execution, and structured rejection of a FIFO engine-state file on Linux.
+
+The new regressions establish these boundaries:
+
+- A metadata repair using actual yt-dlp and generated localhost media preserves
+  files shared with the original acquisition and records an independent output
+  path. A later sync reuses that path and its partial files after interruption or
+  failure. Successful replacement ends reuse of the pending repair journal; the
+  output path remains stable.
+- Invalid or nonregular repair journals, oversized files, and JSON decoder
+  failures stop recovery before any pending journal moves files. Existing
+  journals and shared files already quarantined by an older run remain supported.
+- Engine state and other shared JSON reads reject named pipes, including a file
+  replaced after its pathname check. Missing defaults and ordinary symlinks remain
+  supported. Decoder failures retain structured diagnostics and close descriptors.
+- A continuing slow metadata response cannot evade the updater's overall process
+  deadline. Failure to create its reaper or worker does not abort foreground work.
+- Status exposes exact exclusion keys for later restoration without changing the
+  existing exclusion count or timestamp semantics.
+
+Independent review found and corrected an initial repair-retry path that selected
+a second destination instead of reusing the first. Hosted CI also caught a test
+that assumed every runtime rejects the same JSON nesting depth; the corrected
+test injects the decoder failure and checks error handling and descriptor cleanup.
+Application code did not change for that test correction.
+
+These checks used synthetic state, disposable paths, and controlled local media.
+They add no complete live-channel or personal-cookie qualification to the dated
+release evidence below. [CI scope](../CONTRIBUTING.md#ci-scope) describes when
+ordinary changes use quality checks and when full platform verification runs.
+
 ## Reproduce the local checks
 
 From the repository root, with [uv installed](https://docs.astral.sh/uv/getting-started/installation/):
@@ -229,9 +281,11 @@ does not substitute for native execution. Platform jobs also do not establish
 that every browser-cookie backend, removable drive, network share, or console
 host has been exercised.
 
-Verify runs the native platform matrix on pull requests as well as main. The
-manual publication workflow reuses Verify on the selected version tag, then
-publishes only after those checks and the configured release environment pass.
+Verify retains quality checks on pull requests and main, selecting the native
+matrix for runtime-related or unrecognized changes. Documentation and publishing
+workflow changes can use the smaller ordinary path. Manual verification and the
+publication workflow's reusable call always run all native platforms on the
+selected source; publication also requires the configured release environment.
 
 Live YouTube discovery and acquisition, account-specific access, and
 browser-cookie extraction require their own qualification. Record those as
