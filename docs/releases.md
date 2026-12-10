@@ -43,9 +43,13 @@ Do not silently switch the package name inside a publishing job.
    README is included in the uploaded package's long description; an edit made
    only after upload does not change those built distributions. Keep the alpha
    status and known qualification limits accurate.
-2. Review the candidate and run the Verify workflow on its exact commit. It
+2. Review the candidate and run the full Verify workflow on its exact commit. It
    checks lint, formatting, types, package construction, isolated wheel execution,
    and Linux, macOS, and Windows behavior with the real managed engine.
+   Manual verification and the publication workflow's reusable call always run
+   all three platforms, even for a candidate containing only documentation or
+   publishing-workflow changes. An ordinary PR's quality-only result is not full
+   release verification.
 3. Retain the qualification limits in [verification](verification.md). Local
    integration and platform checks do not establish a complete live YouTube
    archive or qualify a user's browser-cookie profile.

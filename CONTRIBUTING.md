@@ -83,6 +83,27 @@ or a concise reproduction. State which platform and dependency versions were
 actually exercised when that affects the claim. The [verification document](docs/verification.md)
 describes the current evidence and release boundaries.
 
+## CI scope
+
+Every pull request and main-branch push runs workflow validation, Ruff, ty,
+the CI-selection regressions, a package build, and installation of the wheel
+outside the source environment. Main-branch pushes also check installation from
+the public source archive. Workflow validation uses actionlint 1.7.12, with its
+download verified against a pinned SHA-256 checksum; update both together.
+
+The full test suite runs once per native platform, on Linux, Windows, and macOS,
+after those quality checks pass. Documentation-only changes and changes confined
+to the publishing workflow keep the quality checks and skip the platform matrix.
+Publishing workflow edits therefore still receive workflow syntax and expression
+validation. Runtime code, tests, dependencies, CI selection, the verification
+workflow itself, and unknown paths all select the full matrix. Missing comparison
+history or malformed event data also selects the full matrix.
+
+Manual verification always runs all platforms. Reusable verification defaults to
+the full matrix, including the publication workflow's call; an ordinary change
+filter cannot weaken release verification. The workflow itself is never skipped
+by path filters, so it continues to report its checks on documentation changes.
+
 ## License
 
 The project is available under either the MIT license or Apache License 2.0,

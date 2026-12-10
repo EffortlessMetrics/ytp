@@ -818,7 +818,8 @@ class Application:
                 if index:
                     time.sleep(self.settings.attempt_delay)
                 if repair and item.get("repair_needed"):
-                    archive.prepare_repair(item, variant)
+                    prepared = archive.prepare_repair(item, variant)
+                    item["output_stem"] = prepared.get("output_stem", item["output_stem"])
                 archive.mark_started(item, variant)
                 if item.get("live_status") in LIVE:
                     outcome = {"status": "deferred", "error_category": "live", "artifacts": []}

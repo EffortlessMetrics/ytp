@@ -349,6 +349,13 @@ def _print_result(result: Any, machine: bool) -> None:
                 f"Last enumeration: {scan['observed_at']} "
                 f"({'finished' if scan['complete'] else 'partial'})."
             )
+        for exclusion in result.get("excluded_items", []):
+            print(
+                redact(
+                    f"Excluded: {exclusion['item_key']}; {exclusion['reason']} "
+                    f"(since {exclusion['excluded_at']})"
+                )
+            )
         for failure in result.get("failures", []):
             print(
                 redact(

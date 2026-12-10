@@ -32,6 +32,7 @@ _UNSET = object()
 _SCHEMA = 1
 _STATE_SCHEMA = 2
 _UPDATE_TIMEOUT = 600
+_CHECK_TIMEOUT = 15
 _PROBE_TIMEOUT = 30
 _MIN_COMMAND_TIMEOUT = 0.1
 _GENERATION = re.compile(r"[0-9a-f]{32}\Z")
@@ -102,6 +103,33 @@ def _run(
         detail = _safe_error(result.stderr or result.stdout)
         raise EngineError(f"Engine command failed ({result.returncode}): {detail}")
     return result.stdout.strip()
+
+
+def _fetch_latest_version(channel: str) -> str:
+    """Fetch PyPI metadata inside the separately owned update-check process."""
+    request = urllib.request.Request(
+        "https://pypi.org/pypi/yt-dlp/json", headers={"User-Agent": "ytp-engine-updater"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=_CHECK_TIMEOUT) as response:
+            payload = response.read(4 * 1024 * 1024 + 1)
+        if len(payload) > 4 * 1024 * 1024:
+            raise EngineError("PyPI update response exceeds the allowed size.")
+        data = json.loads(payload)
+        versions = [
+            Version(name)
+            for name, files in data["releases"].items()
+            if files
+            and any(not file.get("yanked", False) for file in files)
+            and (channel == "nightly" or not Version(name).is_prerelease)
+        ]
+        if not versions:
+            raise EngineError("PyPI returned no usable yt-dlp releases.")
+        return str(max(versions))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        # urllib already uses Python's verified default certificate paths.
+        detail = certificate_diagnostic(_safe_error(exc), system_certs=True)
+        raise EngineError(f"Could not check for yt-dlp updates: {detail}") from exc
 
 
 class EngineManager:
@@ -714,29 +742,23 @@ class EngineManager:
         return result
 
     def _latest_version(self) -> str:
-        request = urllib.request.Request(
-            "https://pypi.org/pypi/yt-dlp/json", headers={"User-Agent": "ytp-engine-updater"}
+        # urllib's timeout bounds socket inactivity, not DNS resolution or a
+        # response that keeps supplying bytes. Give the whole request an owned
+        # process deadline so those cases cannot retain the worker lock forever.
+        return _valid_version(
+            _run(
+                (
+                    sys.executable,
+                    "-I",
+                    "-m",
+                    "ytp._update",
+                    "--check-version",
+                    "--channel",
+                    self.channel,
+                ),
+                timeout=_CHECK_TIMEOUT,
+            )
         )
-        try:
-            with urllib.request.urlopen(request, timeout=15) as response:
-                payload = response.read(4 * 1024 * 1024 + 1)
-            if len(payload) > 4 * 1024 * 1024:
-                raise EngineError("PyPI update response exceeds the allowed size.")
-            data = json.loads(payload)
-            versions = [
-                Version(name)
-                for name, files in data["releases"].items()
-                if files
-                and any(not file.get("yanked", False) for file in files)
-                and (self.channel == "nightly" or not Version(name).is_prerelease)
-            ]
-            if not versions:
-                raise EngineError("PyPI returned no usable yt-dlp releases.")
-            return str(max(versions))
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            # urllib already uses Python's verified default certificate paths.
-            detail = certificate_diagnostic(_safe_error(exc), system_certs=True)
-            raise EngineError(f"Could not check for yt-dlp updates: {detail}") from exc
 
     def background_update(self) -> None:
         """Worker entry point. A lock prevents duplicate network checks/installers."""
@@ -820,7 +842,18 @@ class EngineManager:
                 "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS,
             }
         )
+        worker = None
+        launched = threading.Event()
+
+        def reap() -> None:
+            launched.wait()
+            if worker is not None:
+                worker.wait()
+
         try:
+            # Establish the reaper before launching. Thread exhaustion must not
+            # abort the foreground command or leave a started child unreaped.
+            threading.Thread(target=reap, daemon=True).start()
             worker = subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,
@@ -829,10 +862,10 @@ class EngineManager:
                 close_fds=True,
                 **kwargs,
             )
-            # A detached process is still our child on POSIX. Reap it while a
-            # long archive is running; the reaper never delays application exit.
-            threading.Thread(target=worker.wait, daemon=True).start()
-        except OSError:
+        except OSError, RuntimeError:
             # Never turn a successful user operation into an updater failure.
             return False
+        finally:
+            # Release the waiter after either launch or failed process creation.
+            launched.set()
         return True

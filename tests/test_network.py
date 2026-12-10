@@ -21,7 +21,7 @@ import pytest
 from ytp import _update, cli
 from ytp.common import YTPError
 from ytp.config import Settings, load_settings
-from ytp.engine import Engine, EngineError, EngineManager
+from ytp.engine import Engine, EngineError, EngineManager, _fetch_latest_version
 from ytp.network import certificate_diagnostic
 from ytp.runner import Runner, classify_error
 from ytp.service import Application, Circuit
@@ -158,7 +158,7 @@ def test_update_check_diagnosis_recognizes_its_existing_system_trust(tmp_path, m
 
     monkeypatch.setattr("urllib.request.urlopen", fail)
     with pytest.raises(EngineError, match="System certificate trust is selected") as error:
-        EngineManager(tmp_path / "engine")._latest_version()
+        _fetch_latest_version("stable")
     assert "certificate verify failed" in str(error.value)
     assert "retry with --system-certs" not in str(error.value)
 

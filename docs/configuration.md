@@ -209,6 +209,13 @@ respectively. Explicit `--help` and `--version` keep their normal text output.
 Only a wrapper `--json` selects this mode; a native argument after `--` does not.
 Raw execution inherits yt-dlp's streams and rejects managed `--json`.
 
+`adopt` returns `0` when its best-effort scan completes, including when inputs
+were skipped. Automation using `--json` should check `invalid` for rejected
+sidecar candidates, `ledger_invalid` for malformed ledger entries, and `errors`
+for sidecar paths and diagnostics if every input must be accepted. A ledger that
+is unreadable, nonregular, or not UTF-8 still produces exit code `2`, as do other
+command errors.
+
 Doctor also returns `1` for an unusable selected engine or an unusable media tool
 at an explicit `download.ffmpeg_location`. Without an explicit media-tool
 location, unavailable FFmpeg or ffprobe produces informational notes. A default

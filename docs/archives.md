@@ -186,6 +186,8 @@ Flat channel listings often lack upload dates. Later extraction does not move an
 already planned file from `undated/`, and a later title or section change does not
 rename an existing destination. This avoids repeated downloads and unexpected
 file movement during ordinary syncs. Adopted files keep their existing paths.
+An explicit repair uses an independent replacement path when the existing
+artifacts are shared with another acquired variant, as described below.
 
 Archive completion requires the final engine outcome and actual, nonempty files
 inside the destination. An information JSON file, thumbnail, ledger entry, or
@@ -210,6 +212,18 @@ ytp --json status ./archives/channel
 ytp audit ./archives/channel
 ytp audit ./archives/channel --hash --probe
 ```
+
+`status` lists items suppressed with `exclude`, including their exact item keys,
+reasons, and original exclusion times. Copy a listed key into
+`ytp restore ITEM_KEY --path PATH` to make that item eligible under the normal
+planning rules again. No earlier run output is needed, including for Generic
+items whose keys contain a URL-derived suffix.
+
+In JSON, `excluded` remains the count, and `excluded_items` contains records with
+`item_key`, `reason`, and `excluded_at`, sorted by item key. `excluded_at` is the
+time that the current exclusion was first recorded; excluding an already
+excluded item can update its reason without resetting that time. Size-policy
+exclusions remain separate under `policy_exclusions`.
 
 These commands are read-only by default. An ordinary audit checks file presence
 and compares its current size with the size recorded when acquired. Optional
@@ -306,6 +320,7 @@ ytp restore 'youtube:VIDEO_ID' --path ./archives/channel
 ```
 
 Use the complete `item_key` from a JSON sync result or a reported failure.
+For an existing exclusion, `status` also lists the key needed by `restore`.
 Generic item keys include their URL-derived suffix. Exclusion preserves existing
 files and observations. Restoring an exclusion does not erase a failed attempt;
 ordinary runs can retry it. Restoration does not authorize repair of previously
@@ -320,16 +335,32 @@ run. The next mutating workflow recovers interrupted attempts before planning.
 Read-only status does not quietly rewrite them as pending.
 
 Before repairing existing artifacts, YTP writes a durable intent journal, marks
-the acquisition as repairing, and moves its recorded files into a unique
-`.ytp/quarantine/` directory. It then marks the acquisition pending. The originals
-are retained; repair does not delete them or overwrite an existing quarantine
-file.
+the acquisition as repairing, and moves files owned only by that acquisition into
+a unique `.ytp/quarantine/` directory. It then marks the acquisition pending. The
+originals are retained; repair does not delete them or overwrite an existing
+quarantine file.
+
+Adoption can associate the same file with several variants. When a repair finds
+such shared artifacts, it leaves those files in place and gives the selected
+acquisition a new output stem under `repaired/<repair-id>/`. For example, repairing
+an adopted metadata variant preserves the original variant's media and sidecar.
+The replacement is downloaded independently, including any postprocessing; other
+variants keep their paths and verification evidence. The new stem is saved in
+the repair journal and reused after interruption. Continue with the same
+`retry PATH --recipe RECIPE --repair` or `sync` command; no manual file moves or
+new recipe are needed.
 
 If interruption occurs between moves, the journal identifies which original
 and quarantine paths belong to the acquisition. Recovery finishes the remaining
 moves before another download begins. A malformed journal, unknown acquisition,
 unrecorded path, or conflicting original and quarantine file stops recovery
-rather than moving unrelated data. Quarantine has no automatic deletion policy.
+rather than moving unrelated data. Every pending journal is checked before any
+recovery move. Journals must be regular JSON files of at most 16 MiB; malformed
+or nonregular files remain untouched and produce an error instead of an
+unbounded read. Older journals remain supported. Shared bytes already moved by
+an interrupted older repair remain in their recorded quarantine location; the
+selected acquisition still receives an independent replacement path. Quarantine
+has no automatic deletion policy.
 
 Repair also stops before moving files owned by a nested YTP archive. This check
 applies to older acquisition records and interrupted repair journals as well as
@@ -356,8 +387,14 @@ Information sidecars must be regular files containing a JSON object of at most
 continue to be indexed. The adoption result includes relative paths and error
 messages in `errors`, alongside the total `invalid` count; malformed JSON contents
 are not echoed in those diagnostics. A ledger must be a readable regular UTF-8
-file, optionally with a byte-order mark. Invalid explicit ledgers fail before
-archive creation. Named pipes cannot leave either read waiting for a writer.
+file, optionally with a byte-order mark. An explicit ledger that cannot be read
+in that form fails before archive creation. Malformed nonblank entries in an
+otherwise readable ledger are skipped and counted in `ledger_invalid`.
+Named pipes cannot leave either read waiting for a writer.
+
+A completed `adopt` scan returns exit code `0` even when it skips inputs. Use
+`--json` and inspect `invalid`, `ledger_invalid`, and the sidecar diagnostics in
+`errors` when automation requires every input to be accepted.
 
 Both initial indexing and explicit `adopt` leave nested YTP archives under their
 own ownership, including files reached through an alias. For a known video

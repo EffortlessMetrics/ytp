@@ -5,8 +5,9 @@ selection, transfer, and post-processing. YTP owns explicit user intent, engine
 selection, persistent work state, and the evidence needed to resume or repair an
 archive.
 
-This document describes the implementation in `0.1.0a5`. The Python package is an
-application; its internal classes are not a stable public Python API.
+This document describes the current development tree. The published alpha's
+qualification record is in [verification](verification.md). The Python package
+is an application; its internal classes are not a stable public Python API.
 
 ## Components and ownership
 
@@ -108,6 +109,12 @@ generation. A failed check or installation preserves the current engine and
 records the failure for local inspection. An explicit update can also refresh
 the dependency stack at the selected yt-dlp version.
 
+The metadata check has a 15-second overall process deadline, followed by bounded
+owned-process shutdown. A slow response cannot extend that deadline by continuing
+to deliver bytes. The background reaper is started before its worker; if a thread
+or process cannot be created, the foreground operation continues without an
+update check.
+
 Pins suppress automatic upgrades. Manual rollback selects and pins a previously
 validated generation. Automatic fallback is limited to a current generation's
 local startup failure; an extractor or network failure does not trigger a
@@ -167,9 +174,11 @@ The database separates these objects:
   eligible for later work.
 
 The output stem is recorded before acquisition and retained across retries.
-Titles changing upstream do not rename existing acquisitions. Different recipe
-options create distinct archive variants instead of allowing one media ID to
-hide a missing audio or container variant.
+An explicit repair isolates replacement output when another acquired variant
+shares the existing artifacts; its new stem is journalled before any move and
+saved with the pending acquisition. Titles changing upstream do not rename
+existing acquisitions. Different recipe options create distinct archive variants
+instead of allowing one media ID to hide a missing audio or container variant.
 
 Success requires the expected structured completion evidence, a successful
 process outcome, and the required nonempty local artifacts. Metadata-only work
@@ -216,9 +225,14 @@ Interrupted acquisitions return to pending work on a later mutating operation.
 Read-only status does not perform recovery.
 
 Repair is explicit. Before replacing a known damaged artifact, YTP records a
-repair journal and moves the existing artifact into quarantine. Recovery checks
-the journal's archive, acquisition, and paths before resuming interrupted moves.
-It refuses to overwrite conflicting originals or quarantine files.
+repair journal and moves exclusively owned artifacts into quarantine. Paths
+also recorded by another acquired variant stay in place; the selected acquisition
+receives an independent output stem so the subsequent download and postprocessing
+cannot overwrite the shared files. Recovery checks every pending journal's
+archive, acquisition, paths, and any output-stem change before resuming interrupted
+moves. Journal reads are bounded and reject nonregular files. Recovery refuses
+to overwrite conflicting originals or quarantine files and retains older shared
+artifacts already quarantined before an interruption.
 
 Audit distinguishes current file presence and size, checksum evidence, and
 ffprobe evidence. A successful weaker check cannot erase a known failure from

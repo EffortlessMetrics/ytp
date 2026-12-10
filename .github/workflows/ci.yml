@@ -6,6 +6,11 @@ on:
     branches: [main]
   workflow_dispatch:
   workflow_call:
+    inputs:
+      full_suite:
+        description: Run all platforms even when the caller's event contains only documentation changes
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -18,17 +23,37 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    outputs:
+      full_suite: ${{ steps.scope.outputs.full }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Validate GitHub Actions workflows
+        shell: bash
+        run: |
+          actionlint_dir="$RUNNER_TEMP/ytp-actionlint"
+          mkdir -p "$actionlint_dir"
+          curl --fail --silent --show-error --location --max-time 30 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            --output "$actionlint_dir/actionlint.tar.gz"
+          printf '%s  %s\n' '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8' "$actionlint_dir/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$actionlint_dir/actionlint.tar.gz" -C "$actionlint_dir" actionlint
+          "$actionlint_dir/actionlint" -color
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: '0.13.13'
           enable-cache: true
       - run: uv sync --locked
+      - name: Select platform checks
+        id: scope
+        env:
+          YTP_FULL_SUITE: ${{ inputs.full_suite }}
+        run: uv run --locked python scripts/ci_scope.py
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked ty check src
-      - run: uv run --locked pytest -m 'not integration'
+      - run: uv run --locked pytest tests/test_ci_scope.py
       - run: uv build
       - name: Install the wheel outside the source environment
         shell: bash
@@ -50,6 +75,8 @@ jobs:
           "$UV_TOOL_BIN_DIR/ytp" --version
 
   platform:
+    needs: quality
+    if: needs.quality.outputs.full_suite == 'true'
     strategy:
       fail-fast: false
       matrix:
