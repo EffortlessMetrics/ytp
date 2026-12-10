@@ -33,14 +33,14 @@ checks the package metadata and source/wheel construction through
 | --- | --- |
 | Source intent | Video/playlist ambiguity, channel sections, normalization, and invalid inputs. |
 | Normal workflow | Bare URL dispatch, current-directory archives, no-source continuation, saved authentication and output options, default failure retries, and nonmutating plans. |
-| Managed engine | Activation after validation, immutable running commands, atomic policy/pointer changes, process death at the commit boundary, legacy migration, revision-aware fallback/update races, and nonmutating health checks. |
+| Managed engine | Activation after validation, immutable running commands, atomic policy/pointer changes, process death at the commit boundary, legacy migration, revision-aware fallback/update races, bounded metadata checks, background-launch failure containment, and nonmutating health checks. |
 | Subprocess boundary | Argument vectors, structured events, bounded output, interruption, return status, artifact checks, POSIX caller SIGTERM/SIGKILL with inherited lock leases, descendant-held pipes after leader exit, and installer/probe timeout cleanup; native Windows Job Object tests exercise descendant cleanup and failed assignment. |
 | Actual yt-dlp | Local HTTP media fixtures, acquisition and sidecars, recipes, metadata-only behavior, repeat runs, and end-to-end archive work. |
 | Authentication and private metadata | Disposable Firefox profiles with distinct containers, stable relative profile paths, exported-cookie write-back, recursive cookie/header removal, metadata-only and MKV jobs, interruption before sidecar persistence, and competing files during final publication. |
 | Certificate trust | Explicit trust selection through discovery, acquisition, raw execution, installers, and background workers; local HTTPS acquisition with a trusted test CA; rejection of untrusted roots and wrong hostnames. |
-| Durable state | Duplicate occurrences, separate acquisition variants, user and size-policy exclusions, ambiguous collection rejection, interrupted attempts, alias-aware adoption, explicit-ledger validation before mutation, nested archive ownership, repair journals, changed symlink boundaries, and structured database errors. |
+| Durable state | Duplicate occurrences, separate acquisition variants, user and size-policy exclusions, ambiguous collection rejection, interrupted attempts, alias-aware adoption, explicit-ledger validation before mutation, nested archive ownership, shared-file repair isolation, repair journals, nonblocking JSON reads, changed symlink boundaries, and structured database errors. |
 | Verification | Changed-size evidence, checksum baselines and mismatches, independent probe findings, and weaker checks preserving known failures. |
-| CLI and configuration | Typed TOML errors, explicit-path behavior, nested command flags, read-only commands, JSON/progress separation, authentication references, and dependency diagnostics. |
+| CLI and configuration | Typed TOML errors, explicit-path behavior, nested command flags, read-only commands, excluded-item listing and restoration, JSON/progress separation, authentication references, and dependency diagnostics. |
 
 Fixtures are synthetic. Tests do not need a personal YouTube account or private
 archive. Network access is needed to provision the development environment;

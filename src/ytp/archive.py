@@ -29,6 +29,7 @@ from .common import FileLock, YTPError, atomic_json, redact
 from .metadata import MetadataError, _validate_existing_sidecar
 
 SCHEMA_VERSION = 1
+_MAX_REPAIR_JOURNAL_BYTES = 16 * 1024 * 1024
 MEDIA_EXTENSIONS = frozenset(
     {
         ".mp4",
@@ -999,28 +1000,78 @@ class Archive:
             raise ArchiveError("A repair artifact is missing from both original and quarantine")
         return source, destination
 
-    def _resume_repair(self, journal_path: Path, journal: dict[str, Any]) -> None:
+    @staticmethod
+    def _shared_repair_paths(db: sqlite3.Connection, key: str, recipe: str) -> set[str]:
+        return {
+            row[0]
+            for row in db.execute(
+                "SELECT DISTINCT artifact.path FROM artifacts AS artifact "
+                "JOIN artifacts AS other ON other.path=artifact.path "
+                "JOIN acquisitions AS owner "
+                "ON owner.item_key=other.item_key AND owner.recipe=other.recipe "
+                "WHERE artifact.item_key=? AND artifact.recipe=? "
+                "AND (other.item_key<>? OR other.recipe<>?) AND owner.acquired_at IS NOT NULL",
+                (key, recipe, key, recipe),
+            )
+        }
+
+    def _unfinished_isolated_repair(self, journal_path: Path, journal: dict[str, Any]) -> bool:
+        if journal.get("phase") != "committed" or not isinstance(journal.get("output_stem"), str):
+            return False
+        with self._connection() as db:
+            row = db.execute(
+                "SELECT output_stem,acquired_at FROM acquisitions WHERE item_key=? AND recipe=?",
+                (journal["item_key"], journal["recipe"]),
+            ).fetchone()
+        if row is None or journal["output_stem"] != row["output_stem"]:
+            return False
+        if not isinstance(journal.get("started_at"), str):
+            raise ArchiveError("Repair journal has an invalid start time")
+        if row["acquired_at"] and row["acquired_at"] > journal["started_at"]:
+            return False
+        return self._validate_repair(journal_path, journal, include_committed=True)
+
+    def _validate_repair(
+        self, journal_path: Path, journal: dict[str, Any], *, include_committed: bool = False
+    ) -> bool:
+        """Preflight a journal without moving files or changing durable state.
+
+        Sharing discovered after an interrupted older repair also gets an
+        independent destination. Any shared bytes already quarantined by that
+        repair stay there; recovery never moves a replacement over them.
+        """
         if journal.get("schema_version") != 1:
             raise ArchiveError("Unsupported repair journal schema")
         if journal.get("archive_id") != self.manifest["archive_id"]:
             raise ArchiveError("Repair journal belongs to a different archive")
         if journal_path.stem != journal.get("repair_id"):
             raise ArchiveError("Repair journal filename does not match its identity")
-        if journal.get("phase") == "committed":
-            return
-        if journal.get("phase") not in {"prepared", "quarantined"}:
+        if not re.fullmatch(r"[0-9a-f]{32}", journal["repair_id"]):
+            raise ArchiveError("Invalid repair journal identity")
+        for field in ("item_key", "recipe", "started_at"):
+            if not isinstance(journal.get(field), str) or not journal[field]:
+                raise ArchiveError(f"Repair journal has an invalid {field}")
+        committed = journal.get("phase") == "committed"
+        isolation_fields = {"previous_output_stem", "output_stem", "preserved_paths"}
+        if committed and not include_committed:
+            if isolation_fields.intersection(journal):
+                if not isolation_fields.issubset(journal):
+                    raise ArchiveError("Repair journal has incomplete output isolation")
+                if not isinstance(journal["output_stem"], str) or not journal["output_stem"]:
+                    raise ArchiveError("Repair journal has an invalid output stem")
+                self._unfinished_isolated_repair(journal_path, journal)
+            return False
+        if not committed and journal.get("phase") not in {"prepared", "quarantined"}:
             raise ArchiveError("Unknown repair journal phase")
-        with self._connection(write=True) as db:
+        with self._connection() as db:
             row = db.execute(
-                "SELECT acquired_at,status FROM acquisitions WHERE item_key=? AND recipe=?",
+                "SELECT acquired_at,output_stem FROM acquisitions WHERE item_key=? AND recipe=?",
                 (journal["item_key"], journal["recipe"]),
             ).fetchone()
             if row is None:
                 raise ArchiveError("Repair journal refers to an unknown acquisition")
             if row and row["acquired_at"] and row["acquired_at"] > journal["started_at"]:
-                journal["phase"] = "committed"
-                atomic_json(journal_path, journal)
-                return
+                return False
             recorded = {
                 artifact["path"]
                 for artifact in db.execute(
@@ -1035,10 +1086,68 @@ class Archive:
                 or len(paths) != len(set(paths))
             ):
                 raise ArchiveError("Repair journal contains unrecorded or duplicate artifact paths")
+            shared = self._shared_repair_paths(db, journal["item_key"], journal["recipe"])
+            isolated = bool(isolation_fields.intersection(journal))
+            if isolated:
+                if not isolation_fields.issubset(journal):
+                    raise ArchiveError("Repair journal has incomplete output isolation")
+                preserved = journal["preserved_paths"]
+                if (
+                    not isinstance(preserved, list)
+                    or not all(isinstance(path, str) and path in recorded for path in preserved)
+                    or len(preserved) != len(set(preserved))
+                    or set(preserved).intersection(paths)
+                ):
+                    raise ArchiveError("Repair journal contains invalid preserved artifact paths")
+                previous = journal["previous_output_stem"]
+                if not isinstance(previous, str) or not previous:
+                    raise ArchiveError("Repair journal has an invalid previous output stem")
+            elif shared:
+                previous = row["output_stem"]
+                journal.update(
+                    previous_output_stem=previous,
+                    output_stem=f"repaired/{journal['repair_id']}/{Path(previous).name}",
+                    preserved_paths=[],
+                )
+                isolated = True
+            if isolated:
+                expected = f"repaired/{journal['repair_id']}/{Path(previous).name}"
+                if journal["output_stem"] != expected or row["output_stem"] not in {
+                    previous,
+                    expected,
+                }:
+                    raise ArchiveError("Repair journal output stem does not match its acquisition")
+                output = self._repair_source(expected)
+                if output.parent.exists() and not output.parent.is_dir():
+                    raise ArchiveError("Repair output directory is not a directory")
+                other = db.execute(
+                    "SELECT 1 FROM acquisitions WHERE output_stem=? AND (item_key<>? OR recipe<>?)",
+                    (expected, journal["item_key"], journal["recipe"]),
+                ).fetchone()
+                if other:
+                    raise ArchiveError("Repair output stem belongs to another acquisition")
+                journal["preserved_paths"] = sorted(set(journal["preserved_paths"]) | shared)
+                journal["paths"] = paths = [
+                    path for path in paths if path not in journal["preserved_paths"]
+                ]
             # Reject every changed boundary before moving even the first artifact.
             # Repeat the checks at each move when resuming an interrupted journal.
-            for relative in paths:
-                self._repair_move_paths(journal["repair_id"], relative)
+            if not committed:
+                for relative in paths:
+                    self._repair_move_paths(journal["repair_id"], relative)
+        return True
+
+    def _resume_repair(self, journal_path: Path, journal: dict[str, Any]) -> None:
+        if not self._validate_repair(journal_path, journal):
+            if journal["phase"] != "committed":
+                journal["phase"] = "committed"
+                atomic_json(journal_path, journal)
+            return
+        # Publish a newly isolated destination before moving any exclusive file.
+        # Older journals are upgraded here after all recovery journals validate.
+        if "output_stem" in journal:
+            atomic_json(journal_path, journal)
+        with self._connection(write=True) as db:
             db.execute(
                 "UPDATE acquisitions SET status='repairing',local_state='damaged',updated_at=? "
                 "WHERE item_key=? AND recipe=?",
@@ -1061,26 +1170,58 @@ class Archive:
         atomic_json(journal_path, journal)
         with self._connection(write=True) as db:
             db.execute(
-                "UPDATE acquisitions SET status='pending',local_state='missing',updated_at=? "
+                "UPDATE acquisitions SET status='pending',local_state='missing',updated_at=?, "
+                "output_stem=COALESCE(?,output_stem) "
                 "WHERE item_key=? AND recipe=? AND (acquired_at IS NULL OR acquired_at<=?)",
-                (_now(), journal["item_key"], journal["recipe"], journal["started_at"]),
+                (
+                    _now(),
+                    journal.get("output_stem"),
+                    journal["item_key"],
+                    journal["recipe"],
+                    journal["started_at"],
+                ),
             )
         journal["phase"] = "committed"
         atomic_json(journal_path, journal)
 
-    def _recover_repairs(self) -> None:
+    def _recover_repairs(self) -> list[dict[str, Any]]:
         if not (self.meta / "repairs").resolve().is_relative_to(self.meta.resolve()):
             raise ArchiveError("Repair journals escape archive state")
+        journals = []
+        pending = set()
         for path in sorted((self.meta / "repairs").glob("*.json")):
-            if path.is_symlink():
+            if path.is_symlink() or path.is_junction():
                 raise ArchiveError("Repair journal must not be a symbolic link")
             try:
-                journal = json.loads(path.read_text("utf-8"))
+                if not path.is_file():
+                    raise ValueError("Repair journal is not a regular file")
+                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+                descriptor = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                        raise ValueError("Repair journal is not a regular file")
+                    with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                        content = stream.read(_MAX_REPAIR_JOURNAL_BYTES + 1)
+                finally:
+                    os.close(descriptor)
+                if len(content) > _MAX_REPAIR_JOURNAL_BYTES:
+                    raise ValueError("Repair journal is too large to validate")
+                journal = json.loads(content)
                 if not isinstance(journal, dict):
                     raise ValueError("Repair journal is not an object")
-                self._resume_repair(path, journal)
-            except (ValueError, KeyError, TypeError) as exc:
+                if self._validate_repair(path, journal):
+                    acquisition = journal["item_key"], journal["recipe"]
+                    if acquisition in pending:
+                        raise ArchiveError(
+                            "Multiple pending repair journals refer to one acquisition"
+                        )
+                    pending.add(acquisition)
+                journals.append((path, journal))
+            except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
                 raise ArchiveError(f"Invalid repair journal: {path.name}") from exc
+        for path, journal in journals:
+            self._resume_repair(path, journal)
+        return [journal for _, journal in journals]
 
     def prepare_repair(self, item: dict[str, Any], recipe: str | None = None) -> dict[str, Any]:
         """Preserve existing artifacts before an explicitly requested repair.
@@ -1091,15 +1232,41 @@ class Archive:
         recipe = recipe or self.manifest["recipe"]
         key = item_key(item)
         with self.lock():
-            self._recover_repairs()
+            recovered = self._recover_repairs()
             with self._connection() as db:
                 row = db.execute(
-                    "SELECT status FROM acquisitions WHERE item_key=? AND recipe=?", (key, recipe)
+                    "SELECT status,output_stem,acquired_at FROM acquisitions "
+                    "WHERE item_key=? AND recipe=?",
+                    (key, recipe),
                 ).fetchone()
                 if row is None or self._required_present(db, key, recipe):
                     return {"prepared": False, "quarantined": 0}
                 if row["status"] == "running":
                     raise ArchiveError("Cannot prepare a repair while this item is running")
+                for journal in recovered:
+                    if (
+                        journal.get("item_key") != key
+                        or journal.get("recipe") != recipe
+                        or journal.get("output_stem") != row["output_stem"]
+                    ):
+                        continue
+                    journal_path = self.meta / "repairs" / f"{journal['repair_id']}.json"
+                    try:
+                        current = self._unfinished_isolated_repair(journal_path, journal)
+                    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+                        raise ArchiveError(f"Invalid repair journal: {journal_path.name}") from exc
+                    if not current:
+                        continue
+                    # Preparation may have committed before the download was
+                    # interrupted. Reuse its destination and partial files until
+                    # a successful replacement advances acquired_at.
+                    return {
+                        "prepared": True,
+                        "repair_id": journal["repair_id"],
+                        "quarantined": 0,
+                        "quarantine": str(self.meta / "quarantine" / journal["repair_id"]),
+                        "output_stem": row["output_stem"],
+                    }
                 paths = [
                     artifact["path"]
                     for artifact in db.execute(
@@ -1126,8 +1293,9 @@ class Archive:
         return {
             "prepared": True,
             "repair_id": repair_id,
-            "quarantined": len(paths),
+            "quarantined": len(journal["paths"]),
             "quarantine": str(self.meta / "quarantine" / repair_id),
+            "output_stem": journal.get("output_stem", row["output_stem"]),
         }
 
     def begin_run(self) -> str:
@@ -1194,7 +1362,12 @@ class Archive:
                     "WHERE status='policy_excluded' ORDER BY item_key"
                 )
             ]
-            excluded = db.execute("SELECT COUNT(*) FROM exclusions").fetchone()[0]
+            excluded_items = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT item_key,reason,excluded_at FROM exclusions ORDER BY item_key"
+                )
+            ]
             ledger_count = db.execute("SELECT COUNT(*) FROM legacy_ledger").fetchone()[0]
             present_media = {
                 row["item_key"]
@@ -1215,7 +1388,8 @@ class Archive:
             "items": media_count,
             "acquisitions": counts,
             "missing": missing,
-            "excluded": excluded,
+            "excluded": len(excluded_items),
+            "excluded_items": excluded_items,
             "failures": failures,
             "policy_exclusions": policy_exclusions,
             "last_scan": dict(latest) if latest else None,

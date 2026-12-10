@@ -208,12 +208,25 @@ def atomic_json(path: Path, data: object, *, overwrite: bool = True) -> None:
 
 
 def read_json(path: Path, default: Any = None) -> Any:
+    path = Path(path)
     try:
-        with Path(path).open(encoding="utf-8") as file:
-            return json.load(file)
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise YTPError(f"JSON file is not a regular file: {path}")
+        # State may be replaced after stat. Nonblocking open and a descriptor
+        # check reject a replacement FIFO before reading or waiting for a writer.
+        # Ordinary symlinks to regular files retain their existing behavior.
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise YTPError(f"JSON file is not a regular file: {path}")
+            with os.fdopen(descriptor, encoding="utf-8", closefd=False) as file:
+                return json.load(file)
+        finally:
+            os.close(descriptor)
     except FileNotFoundError:
         return default
-    except (ValueError, UnicodeError) as error:
+    except (ValueError, UnicodeError, RecursionError) as error:
         raise YTPError(f"Invalid JSON in {path}: {error}") from error
 
 
