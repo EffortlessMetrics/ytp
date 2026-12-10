@@ -290,3 +290,8 @@ make the archive itself suitable for public sharing.
 
 See [verification](verification.md) for the evidence that supports these
 behaviors and the remaining qualification boundaries.
+
+Remote-edit detection and retained source revisions are not implemented.
+The [source-revision design](source-revisions.md) specifies their observation,
+ownership, compatibility, and recovery boundaries separately from output variants
+and local artifact checks.

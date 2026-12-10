@@ -30,6 +30,8 @@ from .metadata import MetadataError, _validate_existing_sidecar
 
 SCHEMA_VERSION = 1
 _MAX_REPAIR_JOURNAL_BYTES = 16 * 1024 * 1024
+_MAX_RUN_SUMMARY_BYTES = 2 * 1024 * 1024
+_PREPARATION_FAILURES_LIMIT = 20
 MEDIA_EXTENSIONS = frozenset(
     {
         ".mp4",
@@ -341,13 +343,25 @@ def _component(text: str, limit: int = 80) -> str:
 
 def _default_stem(item: dict[str, Any], recipe: str) -> str:
     key = item_key(item)
-    year = str(item.get("upload_date") or "")[:4]
-    year = year if len(year) == 4 and year.isdigit() else "undated"
+    published = upload_date(item)
+    year = published[:4] if published else "undated"
+    date_prefix = f"{published} - " if published else ""
     title = _component(str(item.get("title") or item["id"]))
     identity = _component(str(item["id"]), 48)
     digest = hashlib.sha256(key.encode()).hexdigest()[:8]
     prefix = "" if recipe == "original" else f"{_component(recipe, 40)}/"
-    return f"{prefix}{year}/{title} [{identity}-{digest}]"
+    return f"{prefix}{year}/{date_prefix}{title} [{identity}-{digest}]"
+
+
+def upload_date(item: dict[str, Any]) -> str | None:
+    """Use an actual source upload date, never a capture date or partial guess."""
+    value = item.get("upload_date")
+    if not isinstance(value, str) or not re.fullmatch(r"\d{8}", value, flags=re.ASCII):
+        return None
+    try:
+        return datetime.strptime(value, "%Y%m%d").date().isoformat()
+    except ValueError:
+        return None
 
 
 def _hash_file(path: Path) -> str:
@@ -570,6 +584,16 @@ class Archive:
         except OSError:
             return "unreadable", 0
 
+    def _validate_observation_identity(self, db: sqlite3.Connection, source_id: str | None) -> None:
+        previous = self.manifest.get("source_id")
+        if source_id and previous and source_id != previous:
+            raise ArchiveError("Source identity changed; refusing to mix different sources")
+        known = db.execute(
+            "SELECT source_id FROM scans WHERE source_id IS NOT NULL AND origin='remote' LIMIT 1"
+        ).fetchone()
+        if source_id and known and source_id != known[0]:
+            raise ArchiveError("Source identity changed; refusing to mix different sources")
+
     def record_discovery(
         self,
         items: list[dict[str, Any]],
@@ -587,15 +611,8 @@ class Archive:
         scan_id, observed_at = str(uuid.uuid4()), _now()
         with self.lock():
             previous = self.manifest.get("source_id")
-            if source_id and previous and previous != source_id:
-                raise ArchiveError("Source identity changed; refusing to mix different sources")
             with self._connection(write=True) as db:
-                known_identity = db.execute(
-                    "SELECT source_id FROM scans "
-                    "WHERE source_id IS NOT NULL AND origin='remote' LIMIT 1"
-                ).fetchone()
-                if source_id and known_identity and known_identity[0] != source_id:
-                    raise ArchiveError("Source identity changed; refusing to mix different sources")
+                self._validate_observation_identity(db, source_id)
                 db.execute(
                     "INSERT INTO scans VALUES (?, ?, ?, ?, ?, ?)",
                     (scan_id, observed_at, source_id, origin, int(complete), len(cleaned)),
@@ -649,10 +666,12 @@ class Archive:
         assert row is not None
         return row
 
-    def _required_present(self, db: sqlite3.Connection, key: str, recipe: str) -> bool:
+    def _required_findings(
+        self, db: sqlite3.Connection, key: str, recipe: str
+    ) -> list[dict[str, Any]]:
         artifacts = db.execute(
             "SELECT path,size,verification,hash_state,probe_state FROM artifacts "
-            "WHERE item_key=? AND recipe=? AND required=1",
+            "WHERE item_key=? AND recipe=? AND required=1 ORDER BY path",
             (key, recipe),
         ).fetchall()
         invalid = {
@@ -664,13 +683,57 @@ class Archive:
             "unreadable",
             "size_mismatch",
         }
-        return bool(artifacts) and all(
-            row["verification"] not in invalid
-            and row["hash_state"] != "mismatch"
-            and row["probe_state"] != "failed"
-            and self._file_state(row["path"]) == ("present", row["size"])
-            for row in artifacts
-        )
+        findings = []
+        for row in artifacts:
+            presence, size = self._file_state(row["path"])
+            problems = []
+            if presence != "present":
+                problems.append(presence)
+            elif size != row["size"]:
+                problems.append("size_mismatch")
+            if row["hash_state"] == "mismatch":
+                problems.append("hash_mismatch")
+            if row["probe_state"] == "failed":
+                problems.append("probe_failed")
+            if row["verification"] in invalid:
+                problems.append(row["verification"])
+            findings.append(
+                {
+                    "path": row["path"],
+                    "state": problems[0] if problems else "present",
+                    "problems": list(dict.fromkeys(problems)),
+                    "expected_size": row["size"],
+                    "observed_size": size,
+                }
+            )
+        return findings
+
+    def _required_present(self, db: sqlite3.Connection, key: str, recipe: str) -> bool:
+        findings = self._required_findings(db, key, recipe)
+        return bool(findings) and not any(finding["problems"] for finding in findings)
+
+    def bind_destination(self, item: dict[str, Any], recipe: str) -> dict[str, Any]:
+        """Bind a new destination after metadata resolution; retain every existing one.
+
+        A read-only plan's provisional stem is deliberately ignored. The row is
+        durable before the downloader starts, including when that first attempt
+        is interrupted or produces only partial files.
+        """
+        with self.lock(), self._connection(write=True) as db:
+            naming = {key: value for key, value in item.items() if key != "output_stem"}
+            row = self._ensure_acquisition(db, naming, recipe)
+            return {**item, "output_stem": row["output_stem"], "output_bound": True}
+
+    def record_item_metadata(self, item: dict[str, Any]) -> None:
+        """Retain a newer per-item observation without inventing another enumeration."""
+        cleaned = _clean_item(item)
+        with self.lock(), self._connection(write=True) as db:
+            cursor = db.execute(
+                "UPDATE media SET item_json=?,last_seen=? WHERE item_key=?",
+                (json.dumps(cleaned), _now(), item_key(cleaned)),
+            )
+            if cursor.rowcount != 1:
+                raise ArchiveError("Cannot update metadata for an unknown archive item")
 
     def plan(
         self,
@@ -680,6 +743,8 @@ class Archive:
         repair: bool = False,
         persist: bool = True,
         include_interrupted: bool = False,
+        observed_items: list[dict[str, Any]] | None = None,
+        observed_source_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Select work and persist stable destinations before any downloader runs.
 
@@ -690,25 +755,58 @@ class Archive:
         """
         if include_interrupted and persist:
             raise ArchiveError("Including interrupted work requires a read-only plan")
+        if observed_items is not None and persist:
+            raise ArchiveError("Projecting fresh observations requires a read-only plan")
         recipe = recipe or self.manifest["recipe"]
         planned = []
         with (
-            self.lock() if persist or include_interrupted else nullcontext(),
+            self.lock()
+            if persist or include_interrupted or observed_items is not None
+            else nullcontext(),
             self._connection(write=persist) as db,
         ):
-            media = db.execute(
-                "SELECT * FROM media WHERE item_key NOT IN (SELECT item_key FROM exclusions) "
-                "ORDER BY first_seen, item_key"
-            ).fetchall()
+            media = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT item_key,item_json,first_seen FROM media "
+                    "WHERE item_key NOT IN (SELECT item_key FROM exclusions) "
+                    "ORDER BY first_seen, item_key"
+                )
+            ]
+            if observed_items is not None:
+                self._validate_observation_identity(db, observed_source_id)
+                observed = {}
+                for item in observed_items:
+                    cleaned = _clean_item(item)
+                    observed[item_key(cleaned)] = cleaned
+                excluded = {row[0] for row in db.execute("SELECT item_key FROM exclusions")}
+                for row in media:
+                    fresh = observed.pop(row["item_key"], None)
+                    if fresh is not None:
+                        row["item_json"] = json.dumps(fresh)
+                observed_at = _now()
+                media.extend(
+                    {"item_key": key, "item_json": json.dumps(item), "first_seen": observed_at}
+                    for key, item in observed.items()
+                    if key not in excluded
+                )
+                media.sort(key=lambda row: (row["first_seen"], row["item_key"]))
             for row in media:
                 item = json.loads(row["item_json"])
+                # Deferral belongs to the observation, independently of whether
+                # an acquisition has a bound filename. A live item must not
+                # occupy a limited acquisition slot ahead of ready work.
+                if item.get("live_status") in {"is_live", "is_upcoming", "post_live"}:
+                    continue
                 if persist:
                     acquisition = self._ensure_acquisition(db, item, recipe)
+                    output_bound = True
                 else:
                     acquisition = db.execute(
                         "SELECT * FROM acquisitions WHERE item_key=? AND recipe=?",
                         (row["item_key"], recipe),
                     ).fetchone()
+                    output_bound = acquisition is not None
                     if acquisition is None:
                         acquisition = {
                             "status": "pending",
@@ -741,6 +839,7 @@ class Archive:
                     output_stem=acquisition["output_stem"],
                     recipe=recipe,
                     repair_needed=repair_needed,
+                    output_bound=output_bound,
                 )
                 planned.append(item)
         return planned
@@ -1184,31 +1283,78 @@ class Archive:
         journal["phase"] = "committed"
         atomic_json(journal_path, journal)
 
-    def _recover_repairs(self) -> list[dict[str, Any]]:
+    def _repair_journal_paths(self) -> list[Path]:
         if not (self.meta / "repairs").resolve().is_relative_to(self.meta.resolve()):
             raise ArchiveError("Repair journals escape archive state")
+        return sorted((self.meta / "repairs").glob("*.json"))
+
+    @staticmethod
+    def _read_repair_journal(path: Path) -> dict[str, Any]:
+        if path.is_symlink() or path.is_junction():
+            raise ArchiveError("Repair journal must not be a symbolic link")
+        try:
+            if not path.is_file():
+                raise ValueError("Repair journal is not a regular file")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+            descriptor = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise ValueError("Repair journal is not a regular file")
+                with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                    content = stream.read(_MAX_REPAIR_JOURNAL_BYTES + 1)
+            finally:
+                os.close(descriptor)
+            if len(content) > _MAX_REPAIR_JOURNAL_BYTES:
+                raise ValueError("Repair journal is too large to validate")
+            journal = json.loads(content)
+            if not isinstance(journal, dict):
+                raise ValueError("Repair journal is not an object")
+            return journal
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            raise ArchiveError(f"Invalid repair journal: {path.name}") from exc
+
+    def preview_warnings(self) -> list[str]:
+        """Identify recovery work whose effects a read-only plan cannot perform."""
+        warnings = []
+        with self.lock():
+            if self.manifest.get("pending_adoption"):
+                warnings.append(
+                    "Initial adoption is unfinished; resume it before projecting downloads."
+                )
+            try:
+                for path in self._repair_journal_paths():
+                    journal = self._read_repair_journal(path)
+                    if self._validate_repair(path, journal):
+                        warnings.append(
+                            "An interrupted repair must finish before downloads can be projected."
+                        )
+                        break
+                else:
+                    with self._connection() as db:
+                        repairing = db.execute(
+                            "SELECT 1 FROM acquisitions WHERE status='repairing' LIMIT 1"
+                        ).fetchone()
+                    if repairing:
+                        warnings.append(
+                            "Repair recovery is unfinished; resume it before projecting downloads."
+                        )
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                RecursionError,
+                ArchiveError,
+            ) as error:
+                warnings.append(f"Repair recovery needs attention: {redact(str(error))}")
+        return warnings
+
+    def _recover_repairs(self) -> list[dict[str, Any]]:
         journals = []
         pending = set()
-        for path in sorted((self.meta / "repairs").glob("*.json")):
-            if path.is_symlink() or path.is_junction():
-                raise ArchiveError("Repair journal must not be a symbolic link")
+        for path in self._repair_journal_paths():
             try:
-                if not path.is_file():
-                    raise ValueError("Repair journal is not a regular file")
-                flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
-                descriptor = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
-                try:
-                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                        raise ValueError("Repair journal is not a regular file")
-                    with os.fdopen(descriptor, "rb", closefd=False) as stream:
-                        content = stream.read(_MAX_REPAIR_JOURNAL_BYTES + 1)
-                finally:
-                    os.close(descriptor)
-                if len(content) > _MAX_REPAIR_JOURNAL_BYTES:
-                    raise ValueError("Repair journal is too large to validate")
-                journal = json.loads(content)
-                if not isinstance(journal, dict):
-                    raise ValueError("Repair journal is not an object")
+                journal = self._read_repair_journal(path)
                 if self._validate_repair(path, journal):
                     acquisition = journal["item_key"], journal["recipe"]
                     if acquisition in pending:
@@ -1332,22 +1478,168 @@ class Archive:
                 raise ArchiveError(f"Unknown archive item: {key}")
             db.execute("DELETE FROM exclusions WHERE item_key=?", (key,))
 
+    @staticmethod
+    def _last_run(db: sqlite3.Connection) -> dict[str, Any] | None:
+        fields = (
+            "recipe",
+            "variant",
+            "engine_version",
+            "planned",
+            "succeeded",
+            "failed",
+            "deferred",
+            "policy_excluded",
+            "stopped",
+            "recovered",
+            "discovery_complete",
+        )
+        paths = [f"$.{field}" for field in fields] + [
+            f"$.preparation_failures[{index}]" for index in range(_PREPARATION_FAILURES_LIMIT)
+        ]
+        extraction = f"json_extract(summary_json,{','.join('?' for _ in paths)})"
+        projected = True
+        try:
+            # Extract only compact values, even when an interrupted historical
+            # run retained a large results array. Never copy that array to Python.
+            row = db.execute(
+                "SELECT id,started_at,finished_at,status,summary_json IS NOT NULL AS has_summary, "
+                "CASE WHEN json_valid(summary_json) THEN "
+                "CASE WHEN json_type(summary_json)='object' THEN "
+                f"substr({extraction},1,?) END END AS summary_json, "
+                "CASE WHEN json_valid(summary_json) THEN "
+                "CASE WHEN json_type(summary_json,'$.preparation_failures')='array' THEN "
+                "json_array_length(summary_json,'$.preparation_failures') "
+                "END END AS failures_total "
+                "FROM runs ORDER BY started_at DESC,id DESC LIMIT 1",
+                (*paths, _MAX_RUN_SUMMARY_BYTES + 1),
+            ).fetchone()
+        except sqlite3.OperationalError as error:
+            if "no such function" not in str(error).lower():
+                raise
+            # Custom SQLite builds without JSON support retain a bounded reader.
+            projected = False
+            row = db.execute(
+                "SELECT id,started_at,finished_at,status, "
+                "summary_json IS NOT NULL AS has_summary, "
+                "CASE WHEN length(CAST(summary_json AS BLOB))<=? "
+                "THEN summary_json END AS summary_json "
+                "FROM runs ORDER BY started_at DESC,id DESC LIMIT 1",
+                (_MAX_RUN_SUMMARY_BYTES,),
+            ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        has_summary = result.pop("has_summary")
+        failures_total = result.pop("failures_total", None)
+        payload = result.pop("summary_json")
+        result["summary"] = {}
+        if not has_summary:
+            return result
+        try:
+            if payload is None or len(payload.encode("utf-8")) > _MAX_RUN_SUMMARY_BYTES:
+                raise ValueError("Run summary is invalid or too large")
+            decoded = json.loads(payload)
+            if projected:
+                summary = dict(zip(fields, decoded[: len(fields)], strict=True))
+                failures = decoded[len(fields) :]
+            else:
+                if not isinstance(decoded, dict):
+                    raise ValueError("Run summary is not an object")
+                summary = decoded
+                failures = summary.get("preparation_failures", [])
+                failures_total = (
+                    len(failures)
+                    if "preparation_failures" in summary and isinstance(failures, list)
+                    else None
+                )
+        except ValueError, TypeError, RecursionError:
+            result["summary_error"] = (
+                "Saved run summary is invalid or too large; current state is still available."
+            )
+            return result
+        compact: dict[str, Any] = {
+            key: value
+            for key, value in summary.items()
+            if key in fields and isinstance(value, (str, int, float, bool))
+        }
+        if failures_total is not None:
+            diagnostic_fields = {"item_key", "recipe", "error_category", "error_message"}
+            compact["preparation_failures"] = [
+                {
+                    key: redact(value)[:4096] if key == "error_message" else value
+                    for key, value in failure.items()
+                    if key in diagnostic_fields
+                }
+                for failure in failures[:_PREPARATION_FAILURES_LIMIT]
+                if isinstance(failure, dict)
+                and all(isinstance(failure.get(key), str) for key in diagnostic_fields)
+            ]
+            compact["preparation_failures_total"] = failures_total
+            if len(compact["preparation_failures"]) < min(
+                failures_total, _PREPARATION_FAILURES_LIMIT
+            ):
+                result["summary_error"] = (
+                    "Some saved preparation diagnostics are invalid; "
+                    "current state is still available."
+                )
+        result["summary"] = compact
+        return result
+
     def status(self) -> dict[str, Any]:
         with self._connection() as db:
             counts = dict(
                 db.execute("SELECT status,COUNT(*) FROM acquisitions GROUP BY status").fetchall()
             )
+            by_recipe = {}
+            for row in db.execute(
+                "SELECT recipe,status,COUNT(*) FROM acquisitions GROUP BY recipe,status "
+                "ORDER BY recipe,status"
+            ):
+                by_recipe.setdefault(row[0], {})[row[1]] = row[2]
             media_count = db.execute("SELECT COUNT(*) FROM media").fetchone()[0]
             latest = db.execute(
                 "SELECT * FROM scans WHERE origin='remote' ORDER BY observed_at DESC LIMIT 1"
             ).fetchone()
-            missing = sum(
-                not self._required_present(db, row["item_key"], row["recipe"])
-                for row in db.execute(
-                    "SELECT item_key,recipe FROM acquisitions "
-                    "WHERE status IN ('complete','metadata_complete')"
-                )
-            )
+            missing_items = []
+            present_media = set()
+            for row in db.execute(
+                "SELECT item_key,recipe,status FROM acquisitions "
+                "WHERE status IN ('complete','metadata_complete') ORDER BY item_key,recipe"
+            ):
+                findings = self._required_findings(db, row["item_key"], row["recipe"])
+                damaged = [finding for finding in findings if finding["problems"]]
+                if damaged or not findings:
+                    missing_items.append(
+                        {
+                            **dict(row),
+                            "artifacts": damaged,
+                            "problems": list(
+                                dict.fromkeys(
+                                    problem
+                                    for finding in damaged
+                                    for problem in finding["problems"]
+                                )
+                            )
+                            if findings
+                            else ["no_required_artifacts"],
+                        }
+                    )
+                elif row["status"] == "complete":
+                    present_media.add(row["item_key"])
+            unacquired = {"pending": 0, "deferred": 0}
+            for row in db.execute(
+                "SELECT item_json FROM media WHERE "
+                "NOT EXISTS(SELECT 1 FROM acquisitions WHERE acquisitions.item_key=media.item_key) "
+                "AND NOT EXISTS(SELECT 1 FROM exclusions WHERE exclusions.item_key=media.item_key)"
+            ):
+                try:
+                    item = json.loads(row[0])
+                    live = item.get("live_status")
+                except ValueError, TypeError, AttributeError, RecursionError:
+                    raise ArchiveError("Archive item metadata is invalid") from None
+                deferred = isinstance(live, str) and live in {"is_live", "is_upcoming", "post_live"}
+                unacquired["deferred" if deferred else "pending"] += 1
+            last_run = self._last_run(db)
             failures = [
                 dict(row)
                 for row in db.execute(
@@ -1369,13 +1661,6 @@ class Archive:
                 )
             ]
             ledger_count = db.execute("SELECT COUNT(*) FROM legacy_ledger").fetchone()[0]
-            present_media = {
-                row["item_key"]
-                for row in db.execute(
-                    "SELECT item_key,recipe FROM acquisitions WHERE status='complete'"
-                )
-                if self._required_present(db, row["item_key"], row["recipe"])
-            }
             unresolved = sum(
                 row["item_key"] not in present_media
                 for row in db.execute("SELECT item_key FROM legacy_ledger")
@@ -1385,14 +1670,19 @@ class Archive:
             "source": self.manifest["source_url"],
             "source_id": self.manifest.get("source_id"),
             "recipe": self.manifest["recipe"],
+            "default_recipe": self.manifest["recipe"],
             "items": media_count,
             "acquisitions": counts,
-            "missing": missing,
+            "acquisitions_by_recipe": by_recipe,
+            "unacquired": unacquired,
+            "missing": len(missing_items),
+            "missing_items": missing_items,
             "excluded": len(excluded_items),
             "excluded_items": excluded_items,
             "failures": failures,
             "policy_exclusions": policy_exclusions,
             "last_scan": dict(latest) if latest else None,
+            "last_run": last_run,
             "legacy_ledger": {"entries": ledger_count, "unverified": unresolved},
         }
 

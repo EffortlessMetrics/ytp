@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from ytp.archive import AdoptionLedger, Archive, item_key, recipe_base
+from ytp.archive import AdoptionLedger, Archive, item_key, recipe_base, upload_date
 from ytp.common import FileLock, YTPError, atomic_json, read_json, redact
 from ytp.config import Settings
 from ytp.engine import Engine, EngineManager
@@ -99,6 +99,7 @@ class Application:
                 update_interval=settings.update_interval,
                 plugins=settings.plugin_dirs,
                 system_certs=settings.system_certs,
+                progress=self.progress,
             )
         return self._manager
 
@@ -538,21 +539,17 @@ class Application:
             }
             if archive is not None:
                 with archive.lock():
-                    base, variant, _ = self._archive_recipe(
-                        archive, recipe, extra_args, persist=False
-                    )
-                    work = archive.plan(
-                        variant,
-                        retry=retry,
-                        repair=repair,
-                        persist=False,
-                        include_interrupted=True,
-                    )
                     result.update(
                         archive=str(archive.root),
-                        recipe=base,
-                        variant=variant,
-                        known_work=work[:limit] if limit is not None else work,
+                        **self._preview_archive(
+                            archive,
+                            discovery,
+                            recipe=recipe,
+                            retry=retry,
+                            repair=repair,
+                            limit=limit,
+                            extra_args=extra_args,
+                        ),
                     )
             return result
         if archive is None:
@@ -600,6 +597,51 @@ class Application:
             )
         self._register(archive)
         return result
+
+    def _preview_archive(
+        self,
+        archive: Archive,
+        discovery: Discovery | None,
+        *,
+        recipe: str | None,
+        retry: bool,
+        repair: bool,
+        limit: int | None,
+        extra_args: tuple[str, ...],
+    ) -> dict[str, Any]:
+        base, variant, _ = self._archive_recipe(archive, recipe, extra_args, persist=False)
+        known = archive.plan(
+            variant, retry=retry, repair=repair, persist=False, include_interrupted=True
+        )
+        projected = (
+            archive.plan(
+                variant,
+                retry=retry,
+                repair=repair,
+                persist=False,
+                include_interrupted=True,
+                observed_items=discovery.items,
+                observed_source_id=discovery.source_id,
+            )
+            if discovery is not None
+            else known
+        )
+        warnings = archive.preview_warnings()
+        projected_work = None if warnings else projected[:limit]
+        if discovery is not None:
+            self._discovery_blocked(discovery)
+        if self.circuit.reason:
+            projected_work = []
+            warnings.append(f"The run would stop before acquisition: {self.circuit.reason}.")
+        return {
+            "recipe": base,
+            "variant": variant,
+            "default_recipe": archive.manifest["recipe"],
+            "known_work": known[:limit],
+            "projected_work": projected_work,
+            "projection_warnings": warnings,
+            "stopped": self.circuit.reason,
+        }
 
     def _archive_recipe(
         self,
@@ -708,25 +750,22 @@ class Application:
             if discovery is not None:
                 self._validate_discovery(discovery)
             if plan:
-                base, variant, _ = self._archive_recipe(archive, recipe, extra_args, persist=False)
-                # The plan is based on current archive observations. Fresh discovery is
-                # returned separately; it is not committed by this read-only preview.
                 return {
                     "command": "sync",
                     "plan": True,
                     "archive": str(archive.root),
                     "destination": str(archive.root),
-                    "recipe": base,
-                    "variant": variant,
                     "retry": retry,
                     "repair": repair,
-                    "known_work": archive.plan(
-                        variant,
+                    **self._preview_archive(
+                        archive,
+                        discovery,
+                        recipe=recipe,
                         retry=retry,
                         repair=repair,
-                        persist=False,
-                        include_interrupted=True,
-                    )[:limit],
+                        limit=limit,
+                        extra_args=extra_args,
+                    ),
                     "discovery": asdict(discovery) if discovery else None,
                 }
             result = self._sync_archive(
@@ -741,6 +780,55 @@ class Application:
             )
         self._register(archive)
         return result
+
+    def _prepare_destination(
+        self, archive: Archive, item: dict, variant: str, auth: str | None
+    ) -> tuple[dict, dict | None]:
+        """Resolve naming metadata only before a new item's first destination.
+
+        Metadata failures leave the acquisition unbound and eligible on the next
+        run. They cannot strand partial media because no downloader has started.
+        Existing acquisitions, including old pending rows, always keep their path.
+        """
+        if item.get("output_bound", True):
+            return item, None
+        if str(item.get("extractor_key", "")).lower() == "youtube" and not upload_date(item):
+            self.progress(f"Resolving upload date: {item.get('title') or item['id']}")
+            details = self.inspect(_url(item), "video", auth)
+            self._validate_discovery(details)
+            if not details.complete or len(details.items) != 1:
+                error = details.errors[0] if details.errors else {}
+                return item, {
+                    "status": "failed",
+                    "error_category": error.get("category") or "extractor",
+                    "error_message": error.get("message")
+                    or "Could not resolve one item before choosing its archive filename.",
+                    "artifacts": [],
+                }
+            observed = details.items[0]
+            if item_key(observed) != item_key(item):
+                return item, {
+                    "status": "failed",
+                    "error_category": "identity",
+                    "error_message": (
+                        "Naming metadata belongs to a different item; no file was written."
+                    ),
+                    "artifacts": [],
+                }
+            # A per-item probe has no collection position or section of its
+            # own. Preserve that context while retaining its fresher metadata.
+            item = {
+                **item,
+                **{
+                    key: value
+                    for key, value in observed.items()
+                    if value is not None and key not in {"section", "playlist_index", "source_url"}
+                },
+            }
+            archive.record_item_metadata(item)
+        if item.get("live_status") in LIVE:
+            return item, None
+        return archive.bind_destination(item, variant), None
 
     def _sync_archive(
         self,
@@ -787,9 +875,9 @@ class Application:
                         aliases.append(observed)
                 archive.manifest["source_url"] = canonical
                 atomic_json(archive.manifest_path, archive.manifest)
-        items = archive.plan(variant, retry=retry, repair=repair)
-        if limit is not None:
-            items = items[:limit]
+        # Bind new filenames only after the selected item's naming metadata is
+        # available. Unselected work remains represented by its source record.
+        items = archive.plan(variant, retry=retry, repair=repair, persist=False)
         run_id = archive.begin_run()
         result: dict[str, Any] = {
             "command": "sync",
@@ -797,34 +885,56 @@ class Application:
             "archive": str(archive.root),
             "recipe": recipe,
             "variant": variant,
-            "planned": len(items),
+            "planned": min(len(items), limit) if limit is not None else len(items),
             "succeeded": 0,
             "failed": 0,
             "deferred": 0,
             "policy_excluded": 0,
             "stopped": None,
             "recovered": recovered,
+            "preparation_failures": [],
             "discovery_complete": discovery.complete if discovery else None,
             "discovery_errors": discovery.errors if discovery else [],
             "results": [],
         }
         if discovery and self._discovery_blocked(discovery):
             result["stopped"] = self.circuit.reason
+        attempted = 0
         try:
             for index, item in enumerate(items):
+                if limit is not None and attempted >= limit:
+                    break
                 if self.circuit.reason:
                     result["stopped"] = self.circuit.reason
                     break
                 if index:
                     time.sleep(self.settings.attempt_delay)
-                if repair and item.get("repair_needed"):
-                    prepared = archive.prepare_repair(item, variant)
-                    item["output_stem"] = prepared.get("output_stem", item["output_stem"])
-                archive.mark_started(item, variant)
-                if item.get("live_status") in LIVE:
+                outcome = None
+                if item.get("live_status") not in LIVE:
+                    item, outcome = self._prepare_destination(archive, item, variant, auth)
+                    if outcome is not None:
+                        result["preparation_failures"].append(
+                            {
+                                "item_key": item_key(item),
+                                "recipe": variant,
+                                "error_category": outcome["error_category"],
+                                "error_message": redact(str(outcome["error_message"]))[:4096],
+                            }
+                        )
+                if outcome is None and item.get("live_status") in LIVE:
+                    # A deferred observation does not bind its final filename.
                     outcome = {"status": "deferred", "error_category": "live", "artifacts": []}
-                else:
-                    self.progress(f"[{index + 1}/{len(items)}] {item.get('title') or item['id']}")
+                    if item.get("output_bound", True):
+                        archive.mark_started(item, variant)
+                        outcome.update(archive.record_result(item, variant, outcome))
+                elif outcome is None:
+                    if repair and item.get("repair_needed"):
+                        prepared = archive.prepare_repair(item, variant)
+                        item["output_stem"] = prepared.get("output_stem", item["output_stem"])
+                    archive.mark_started(item, variant)
+                    self.progress(
+                        f"[{index + 1}/{result['planned']}] {item.get('title') or item['id']}"
+                    )
                     outcome = self.runner().download(
                         _url(item),
                         archive.root,
@@ -835,16 +945,20 @@ class Application:
                         progress=self.progress,
                     )
                     result["engine_version"] = outcome.get("engine_version")
-                outcome.update(archive.record_result(item, variant, outcome))
+                    outcome.update(archive.record_result(item, variant, outcome))
                 result["results"].append({"item_key": item_key(item), **outcome})
                 if outcome["status"] in SUCCESS:
                     result["succeeded"] += 1
                 elif outcome["status"] == "deferred":
                     result["deferred"] += 1
+                    if limit is not None:
+                        result["planned"] = min(len(items), limit + result["deferred"])
                 elif outcome["status"] == "policy_excluded":
                     result["policy_excluded"] += 1
                 else:
                     result["failed"] += 1
+                if outcome["status"] != "deferred":
+                    attempted += 1
                 if self.circuit.observe(outcome):
                     result["stopped"] = self.circuit.reason
                     break

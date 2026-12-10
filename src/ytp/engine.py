@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,6 +154,7 @@ class EngineManager:
         python: str = "3.15",
         plugins: tuple[str, ...] = (),
         system_certs: bool = False,
+        progress: Callable[[str], None] | None = None,
     ) -> None:
         if provider not in {"managed", "system"}:
             raise EngineError("Engine provider must be 'managed' or 'system'.")
@@ -172,6 +174,8 @@ class EngineManager:
         self.python = python
         self.plugins = tuple(str(Path(p).expanduser().resolve()) for p in plugins)
         self.system_certs = system_certs
+        self._progress = progress or (lambda _: None)
+        self._background = False
         self._deadline: float | None = None
         self._candidate_generation: str | None = None
         self._lock = FileLock(self.home / "engine.lock", timeout=5)
@@ -485,6 +489,10 @@ class EngineManager:
                 certificate_diagnostic(str(error), system_certs=self.system_certs)
             ) from error
 
+    def _report_progress(self, message: str) -> None:
+        if not self._background:
+            self._progress(message)
+
     def _probe(self, command: tuple[str, ...]) -> str:
         """Keep validation inside an active installation's remaining budget."""
         timeout = _PROBE_TIMEOUT
@@ -496,6 +504,7 @@ class EngineManager:
         return _run(command, timeout=timeout)
 
     def _build(self, version: str | None, channel: str) -> str:
+        self._report_progress(f"Preparing Python {self.python} for the managed download engine...")
         generation = uuid.uuid4().hex
         self._candidate_generation = generation
         directory = self._generation_dir(generation)
@@ -504,6 +513,7 @@ class EngineManager:
         self._uv(
             "venv", "--no-project", "--managed-python", "--python", self.python, str(directory)
         )
+        self._report_progress("Installing yt-dlp, JavaScript support, and Deno...")
         python = directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         package = "yt-dlp[default]" + (f"=={version}" if version else "")
         args = [
@@ -527,6 +537,7 @@ class EngineManager:
         if channel == "nightly" or (version and Version(version).is_prerelease):
             args.extend(("--prerelease-package", "yt-dlp=allow"))
         self._uv(*args)
+        self._report_progress("Checking the new download engine...")
         metadata = json.loads(
             self._probe(
                 (
@@ -608,6 +619,8 @@ class EngineManager:
             self._deadline = time.monotonic() + _UPDATE_TIMEOUT
             self._candidate_generation = None
             cleanup_candidate = True
+            previous_background = self._background
+            self._background = background
             try:
                 generation = self._build(version, selected_channel)
                 engine = self._load(generation)
@@ -620,6 +633,7 @@ class EngineManager:
                     last_error=None,
                 )
                 self._write_state(state)
+                self._report_progress(f"Managed download engine ready: yt-dlp {engine.version}.")
                 return engine
             except (EngineError, OSError, ValueError) as exc:
                 if isinstance(exc, _EngineProcessError):
@@ -638,6 +652,7 @@ class EngineManager:
                     raise
                 raise EngineError(_safe_error(exc)) from exc
             finally:
+                self._background = previous_background
                 self._deadline = None
                 if self._candidate_generation is not None:
                     unfinished = self._generation_dir(self._candidate_generation)
