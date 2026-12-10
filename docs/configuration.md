@@ -6,6 +6,11 @@ reading its contents, so it remains available when a file is missing or invalid.
 reports resolved settings. Commands that use settings reject explicitly requested
 missing files, unknown settings, and invalid types.
 
+For first-time setup, upgrades, and locating FFmpeg on Windows, use
+[installation](installation.md). This page follows the development tree;
+[the a5 version](https://github.com/EffortlessMetrics/ytp/blob/v0.1.0a5/docs/configuration.md)
+matches the published `0.1.0a5` package.
+
 ```toml
 schema_version = 1
 
@@ -41,6 +46,12 @@ archives use the current directory itself unless an archive root is explicitly
 configured. That configured root contains source-specific directories. Continuing
 an archive with `ytp` alone or `sync` requires an existing marker
 and database and does not recreate an absent or unmounted archive.
+
+`download.recipe` sets the default for one-off jobs and newly created archives.
+An existing archive keeps the default recipe saved at creation. Passing
+`--recipe` to a later run selects an output for that run without replacing the
+archive's saved default. Extra output options persist separately for each recipe;
+see [saved recipes and variants](archives.md#identity-occurrences-and-output-variants).
 
 ## Locations
 
@@ -96,6 +107,32 @@ underlying error and relevant trust guidance. `doctor` reports the configured
 `network.system_certs` value without making a remote TLS request.
 
 ## Engine policy
+
+Each run uses one fixed engine generation. After an online operation resolves
+that engine, YTP can launch a bounded background update check, at most once per
+configured interval. A validated replacement becomes current for later runs;
+a failed update retains the working generation. There is no continuously running
+service.
+
+Choose the command for the policy change you intend:
+
+| Command | Effect |
+| --- | --- |
+| `ytp engine status` | Read saved policy and generation information without probing executables. |
+| `ytp doctor` | Probe the selected engine locally without installing, updating, or activating a fallback. |
+| `ytp engine install` | Prepare an engine under the selected channel and pin policy. |
+| `ytp engine update` | Refresh the managed engine and its dependencies under that policy. |
+| `ytp engine pin VERSION` | Install/select an exact version and suppress automatic upgrades. |
+| `ytp engine unpin` | Remove the active pin so ordinary channel updates can resume. |
+| `ytp engine channel nightly` | Select nightly releases for subsequent updates; an existing pin still takes precedence. |
+| `ytp engine channel stable` | Select stable releases for subsequent updates; an existing pin still takes precedence. |
+| `ytp engine rollback` | Select the previous validated generation and pin its version. |
+
+Replace `VERSION` with the desired exact version. Changing a channel does not
+immediately install a generation; run `ytp engine update` when you want to apply
+that selection. Explicit updates refresh the dependency stack, while automatic
+checks avoid reinstalling an unchanged yt-dlp release. Updating the engine is
+separate from [updating the YTP application](installation.md#update-ytp).
 
 Engine commands persist explicit pin/channel choices together with the current
 and previous generations in `engine/state.json` (schema 2). These explicit
@@ -225,7 +262,13 @@ successful download run fail.
 
 `--offline` refuses network workflows. `retry PATH --plan --offline` previews
 stored work without discovery or engine installation; ordinary `sync --plan`
-may still contact the source. Status, audit, configuration, and local engine
+combines fresh observations with stored state without saving them. Its JSON
+`projected_work` is the selected work and `known_work` is the earlier saved-state
+view. Pending adoption or repair produces a null projection with explanatory
+`projection_warnings`. See [archive previews](archives.md#discovery-and-acquisition-are-separate)
+for interruption and provisional-path behavior.
+
+Status, audit, configuration, and local engine
 status already operate offline. `sync --all` and `retry --all` report an
 inaccessible or corrupt archive and continue with later registered archives;
 expected local failures return exit code `1`, and shared circuit stops still

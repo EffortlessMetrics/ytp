@@ -162,6 +162,36 @@ def test_adoption_indexes_actual_sidecar_and_media_without_rewriting(
     assert Application(settings).sync(target)["planned"] == 0
 
 
+@pytest.mark.integration
+def test_dated_archive_destination_with_actual_local_download(
+    settings, media, real_engine, tmp_path, monkeypatch
+):
+    url, fixture = media
+    app = Application(settings)
+    inspect = app.inspect
+
+    def dated_discovery(*args, **kwargs):
+        discovery = inspect(*args, **kwargs)
+        # The fixture controls the source date; extraction, transfer, sidecar
+        # publication, and archive completion still use the real local engine.
+        for item in discovery.items:
+            item["upload_date"] = "20240302"
+        return discovery
+
+    monkeypatch.setattr(app, "inspect", dated_discovery)
+    target = tmp_path / "dated archive"
+    result = app.archive(url, to=target)
+    assert result["succeeded"] == 1, result
+    stored = next(target.rglob("*.wav"))
+    assert stored.parent.name == "2024"
+    assert stored.name.startswith("2024-03-02 - ")
+    assert stored.read_bytes() == fixture.read_bytes()
+    before = stored.stat().st_mtime_ns
+    assert app.sync(target)["planned"] == 0
+    assert stored.stat().st_mtime_ns == before
+    assert Archive.open(target).audit(hash_files=True, probe=True)["issues"] == []
+
+
 def test_interrupt_leaves_item_retryable_and_closes_run(settings, tmp_path):
     class InterruptedRunner:
         def discover(self, *args, **kwargs):

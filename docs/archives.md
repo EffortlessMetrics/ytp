@@ -13,6 +13,9 @@ Explicit `get` and `archive` select either workflow when needed. `sync PATH`
 continues an existing archive at another path, and `retry PATH` processes known
 work without refreshing discovery. They are optional controls.
 
+This guide follows the current development tree. For the published `0.1.0a5`
+package, use the [matching release guide](https://github.com/EffortlessMetrics/ytp/blob/v0.1.0a5/docs/archives.md).
+
 ## Choose the source
 
 Replace the example handle and uppercase IDs below with the source you want.
@@ -29,17 +32,27 @@ PowerShell handle shorthand and other shell-specific cases.
 | A channel URL ending in `/videos`, `/shorts`, or `/streams` | That section only |
 | Another supported HTTP(S) URL | One item; persistent generic collections are unsupported |
 
+To keep archive state for one video:
+
 ```sh
-# One item, with state for subsequent checks and recovery.
 ytp archive youtu.be/VIDEO_ID --to ./archives/one-video
+```
 
-# All three channel tabs.
+To select all three channel tabs:
+
+```sh
 ytp youtube.com/@examplechannel --to ./archives/channel
+```
 
-# Only the channel's stream recordings.
+To select only the channel's stream recordings instead:
+
+```sh
 ytp youtube.com/@examplechannel/streams --to ./archives/streams
+```
 
-# A playlist, even when the supplied link also names a video.
+To select a playlist from a link that also names one video:
+
+```sh
 ytp "https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID" --as playlist --to ./archives/playlist
 ```
 
@@ -108,6 +121,12 @@ Live, upcoming, and still-processing items are deferred. A later sync can observ
 their changed status and acquire them then. A retry without discovery cannot
 learn that a previously observed live item has finished.
 
+On current `main`, known live observations do not occupy an acquisition-limit
+slot. If a new item's full metadata reveals live status later, the run saves
+that observation and advances to ready work. Such deferrals can add metadata
+lookups and increase the reported planned count; `--limit` still bounds the
+nondeferred attempts. Unbound deferred items are visible in status.
+
 When yt-dlp confirms a skip under explicitly selected `--min-filesize` or
 `--max-filesize` limits, YTP records `policy_excluded`, with the reason visible
 in `status --json`. These exclusions do not count as failures or acquired media
@@ -122,11 +141,26 @@ ytp youtube.com/@examplechannel --plan
 ytp --json sync ./archives/channel --plan
 ```
 
-For an existing archive, a plan returns work from the stored observations and
-reports fresh discovery separately; the preview does not commit that discovery.
-These plans can use the network and initialize the managed engine. They do not
-download media. `status` and `audit` need neither network discovery nor an engine
-installation.
+For an existing archive, a plan combines fresh observations with its saved state
+and applies the same selection rules as a run: completed acquisitions, exclusions,
+retry and repair choices, changed live status, and the acquisition limit. Items
+absent from the latest listing retain their earlier observations. The preview
+does not commit discovery or create acquisition records. It can use the network
+and initialize the managed engine, but it does not download media. `status` and
+`audit` need neither network discovery nor an engine installation.
+
+In JSON, `projected_work` is the selected work after fresh discovery, while
+`known_work` retains the saved-state view from before that discovery. Both lists
+respect `--limit`. `recipe` and `variant` identify the selected output;
+`default_recipe` identifies the archive's saved default. Each item's
+`output_bound` says whether its destination is already stored. An unbound path is
+provisional until the new acquisition resolves its metadata and binds a destination.
+Selection does not guarantee a successful download: live items can be deferred,
+and extraction or acquisition can still fail.
+
+The projection uses the available observations without resolving every item's
+full metadata. A later per-item check can change availability and advance the
+run to another item within its acquisition limit.
 
 To preview only already known work without discovery, network access, or engine
 installation, use:
@@ -137,8 +171,15 @@ ytp retry ./archives/channel --plan --offline
 
 Existing-archive previews take the archive lock and include interrupted running
 acquisitions that an actual retry would recover. They leave attempt history,
-files, and repair journals unchanged. Interrupted repairs still require the
-normal mutating recovery path before their remaining work can be planned.
+files, and repair journals unchanged. With offline retry, `projected_work` and
+`known_work` use the same stored observations.
+
+Unfinished initial adoption or interrupted repair can change which files satisfy
+the next run. Those operations require mutating recovery, so the preview reports
+`projected_work: null` and explains the boundary in `projection_warnings` instead
+of presenting an incomplete selection as final. `known_work` remains available
+for inspection. A source circuit stop reports an empty projection and its
+`stopped` reason because acquisition would not begin.
 
 ## Identity, occurrences, and output variants
 
@@ -149,6 +190,12 @@ URLs, so its identity also includes a hash of the webpage URL, including its
 query string. Generic URLs are scoped conservatively rather than merged by
 filename.
 
+Completed acquisitions are reused when that identity and output intent match.
+YTP does not currently detect or retain revisions of media edited remotely
+under the same identity. A later source scan can update observations, but it
+does not establish that previously acquired bytes match the current remote
+rendition. Local hash and probe checks assess the saved artifacts.
+
 Playlist occurrences remain separate from media identity. If a playlist repeats
 the same video at several positions, YTP records those occurrences and plans one
 acquisition of that media for each requested output variant within the archive.
@@ -158,14 +205,41 @@ contain separate copies.
 
 Recipes express the requested output: `original`, `mkv`, `compatible`, `audio`,
 `mp3`, or `metadata`. An audio acquisition does not satisfy a request for the
-original video. Explicit managed arguments that affect the output are persisted
-and fingerprinted into a separate variant, such as `original@<fingerprint>`.
-Equivalent-looking argument vectors can therefore produce separate variants;
-the fingerprint identifies the recorded request, not a content hash.
+original video.
+
+The recipe selected when an archive is created becomes its saved default.
+Without an explicit recipe, a new archive uses `download.recipe` from the
+configuration, which defaults to `original`. For example, to create an archive
+whose normal continuation keeps MP3 audio current:
+
+```sh
+ytp youtube.com/@examplechannel --recipe mp3 --to ./archives/audio-channel
+```
+
+A later `ytp sync ./archives/audio-channel`, or `ytp` from inside that directory,
+uses its saved `mp3` recipe. Changing the global `download.recipe` does not change
+an existing archive's default.
+
+On an existing archive, `--recipe` selects an output for that run without changing
+the saved default. To add audio to an archive that normally acquires `original`:
 
 ```sh
 ytp sync ./archives/channel --recipe audio
-ytp sync ./archives/channel --recipe original -- --format 'bv*[height<=1080]+ba/b'
+```
+
+Keep `--recipe audio` on later commands intended to continue that audio output.
+Omitting it returns to the archive's saved default. `status --json` reports that
+default in its `recipe` field.
+
+Explicit managed arguments that affect the output are persisted and
+fingerprinted into a separate variant, such as `original@<fingerprint>`.
+Equivalent-looking argument vectors can therefore produce separate variants;
+the fingerprint identifies the recorded request, not a content hash.
+
+For example, to limit an archive's original-video format selection:
+
+```sh
+ytp sync ./archives/channel --recipe original -- --format "bv*[height<=1080]+ba/b"
 ```
 
 Saved options are reused for subsequent runs of that recipe when no new explicit
@@ -176,18 +250,26 @@ not become YTP-managed acquisitions automatically.
 
 ## File layout and completion
 
-Each planned variant receives a stable relative output stem before acquisition.
-It includes a readable title, the media ID, and an identity-derived suffix.
-The default original variant is grouped under the upload year when discovery
-provided that date. Otherwise it uses `undated/`. Other variants have their own
-prefix directory.
+On current `main`, newly bound archive destinations include the source's full
+upload date, readable title, media ID, and an identity-derived suffix:
 
-Flat channel listings often lack upload dates. Later extraction does not move an
-already planned file from `undated/`, and a later title or section change does not
-rename an existing destination. This avoids repeated downloads and unexpected
-file movement during ordinary syncs. Adopted files keep their existing paths.
-An explicit repair uses an independent replacement path when the existing
-artifacts are shared with another acquired variant, as described below.
+```text
+2024/2024-03-15 - Example title [VIDEO_ID-a1b2c3d4]
+```
+
+The extension depends on the actual output. Other variants have their own
+prefix directory. If a flat YouTube listing lacks a valid upload date, YTP
+fetches item metadata for selected new items before binding their destination.
+An item still lacking a valid full date uses `undated/` without a date prefix.
+A plan can show a provisional name; newly selected live media remains unbound
+until it is ready to acquire.
+
+Existing destinations remain stable, including acquired, pending, partially
+downloaded, and adopted paths. A later title or date does not rename them, and
+ordinary sync does not move old files from `undated/`. This naming change does
+not apply to one-off downloads. An explicit repair uses an independent
+replacement path when the existing artifacts are shared with another acquired
+variant, as described below.
 
 Archive completion requires the final engine outcome and actual, nonempty files
 inside the destination. An information JSON file, thumbnail, ledger entry, or
@@ -212,6 +294,34 @@ ytp --json status ./archives/channel
 ytp audit ./archives/channel
 ytp audit ./archives/channel --hash --probe
 ```
+
+`status` separates the latest acquisition run from the latest remote enumeration.
+It reports the saved default recipe, acquisition counts by output variant, and
+the item keys, recipes, and required-file problems behind the missing-or-damaged
+count. This makes it possible to choose the affected recipe when requesting
+repair. The last run includes its outcome and compact counts; a finished
+enumeration alone does not establish that acquisition finished.
+
+In JSON, `last_scan` keeps its enumeration meaning, while `last_run` contains
+`id`, `started_at`, `finished_at`, `status`, and a compact `summary`. It is `null`
+before the first run. Malformed or oversized historical summaries produce a
+`summary_error` while current archive counts remain available. Full per-item run
+results are not repeated in this summary.
+
+Metadata preparation can fail before a new item has an acquisition record.
+`last_run.summary.preparation_failures` retains the first 20 such item keys,
+recipes, and diagnostics; `preparation_failures_total` reports the full count.
+These items remain unbound and eligible for ordinary continuation. Their failures
+are separate from the missing-or-damaged count for previously completed work.
+
+`acquisitions` remains the aggregate of stored acquisition rows;
+`acquisitions_by_recipe` separates those counts by variant. `missing_items`
+identifies the completed acquisitions counted by `missing`, including their
+required artifact paths and current or retained problems. Failed acquisitions
+remain in `failures`. `unacquired` separately counts non-excluded known items
+without any acquisition record as `pending` or `deferred`; it does not count
+every additional recipe that could be requested. `default_recipe` has the same
+saved-default meaning as the existing `recipe` field.
 
 `status` lists items suppressed with `exclude`, including their exact item keys,
 reasons, and original exclusion times. Copy a listed key into
@@ -307,16 +417,24 @@ download. Use `--repair` on the same command to restore it. Retrying an unfinish
 acquisition cannot bypass the explicit repair required for known-damaged,
 previously acquired media.
 
-```sh
-# Inside an archive: continue, or explicitly restore missing/damaged files.
-ytp
-ytp --repair
+Inside an archive, `ytp` continues its normal work. Use `ytp --repair` when you
+also intend to restore missing or known-damaged acquisitions. From elsewhere,
+name the archive path:
 
-# The same behavior is available when naming its source or path.
-ytp youtube.com/@examplechannel --to ./archives/channel --repair
-ytp sync ./archives/channel
-ytp exclude 'youtube:VIDEO_ID' --path ./archives/channel
-ytp restore 'youtube:VIDEO_ID' --path ./archives/channel
+```sh
+ytp sync ./archives/channel --repair
+```
+
+To suppress a known item from future work:
+
+```sh
+ytp exclude youtube:VIDEO_ID --path ./archives/channel
+```
+
+To remove that suppression later:
+
+```sh
+ytp restore youtube:VIDEO_ID --path ./archives/channel
 ```
 
 Use the complete `item_key` from a JSON sync result or a reported failure.
@@ -369,12 +487,33 @@ silently discard them or transfer the nested archive's files to its parent.
 
 ## Adopt an existing archive
 
+Use adoption to bring an existing directory of yt-dlp downloads under YTP's
+state and recovery rules. It is a local indexing operation: it does not contact
+the source or download missing items.
+
+First select the directory and the source it should follow:
+
 ```sh
 ytp adopt ./existing-channel --source youtube.com/@examplechannel
-
-# An explicitly selected legacy ledger can also be imported as evidence.
-ytp adopt ./existing-channel --source youtube.com/@examplechannel --ledger ./existing-channel/downloaded.txt
+ytp status ./existing-channel
 ```
+
+Review the adoption result for skipped files, then continue the archive when
+you are ready to discover and acquire source items:
+
+```sh
+ytp sync ./existing-channel
+```
+
+Later, `ytp` from inside `./existing-channel` performs the same continuation.
+To inspect only the work already known from local indexing before that source
+scan, use `ytp retry ./existing-channel --plan --offline`. A plain `sync --plan`
+can contact the source; it reports fresh discovery separately from stored work.
+
+When adoption creates a new archive, `--recipe` chooses its saved default just
+as it does for a new source archive. Without it, adoption uses the configured
+default recipe. Adding another recipe to an existing archive does not replace
+its saved default; see [recipes and saved options](#identity-occurrences-and-output-variants).
 
 Adoption reads information JSON sidecars and looks for matching, nonempty final
 media files beside them. It leaves their names, locations, bytes, and the legacy
@@ -405,8 +544,15 @@ source remains eligible for adoption.
 
 By default, adoption reads `downloaded.txt` inside the archive if present. An
 explicit `--ledger` path is relative to the working directory; a missing or
-unreadable explicit ledger is an error. Duplicate ledger IDs are deduplicated as
-historical evidence. A ledger entry without suitable local media remains
+unreadable explicit ledger is an error. To select a ledger stored elsewhere,
+use this form when adopting:
+
+```sh
+ytp adopt ./existing-channel --source youtube.com/@examplechannel --ledger ./legacy-downloads.txt
+```
+
+Duplicate ledger IDs are deduplicated as historical evidence. A ledger entry
+without suitable local media remains
 unverified and does not suppress a future acquisition. Generic legacy sidecars
 without a usable webpage URL cannot establish an unambiguous remote identity and
 are not automatically adopted as completed media.

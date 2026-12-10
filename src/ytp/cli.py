@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import shutil
 import sys
@@ -247,16 +248,29 @@ def parser(*, automatic: bool = False, json_errors: bool = False) -> argparse.Ar
         child.add_argument("--path", type=Path, default=Path("."))
 
     child = command("engine", "Install, update, pin, or roll back the yt-dlp engine")
+    child.epilog = (
+        "These commands manage yt-dlp. To upgrade YTP itself, update the ytpx package "
+        "with its installer."
+    )
     sub = child.add_subparsers(dest="action", required=True, parser_class=parser_class)
-    for action in ("status", "install", "update", "rollback", "pin", "unpin", "channel"):
-        action_parser = sub.add_parser(action)
+    actions = {
+        "status": "Show saved selection and policy without checking executables",
+        "install": "Prepare an engine if needed; reuse a usable selected generation",
+        "update": "Install a fresh engine generation under the selected version policy",
+        "rollback": "Select the previous generation and pin its version",
+        "pin": "Install an exact yt-dlp version and hold it against automatic updates",
+        "unpin": "Remove the pin so automatic updates can resume when enabled",
+        "channel": "Choose the channel for future updates; does not update immediately",
+    }
+    for action, description in actions.items():
+        action_parser = sub.add_parser(action, help=description, description=description)
         _common(action_parser, child=True)
         if action == "pin":
-            action_parser.add_argument("version")
+            action_parser.add_argument("version", help="exact yt-dlp release version")
         elif action == "channel":
             action_parser.add_argument("channel", choices=("stable", "nightly"))
 
-    command("doctor", "Report local configuration and dependency health")
+    command("doctor", "Check local engine and media tools without network access or installation")
     child = command("config", "Locate, initialize, or inspect YTP configuration")
     child.add_argument("action", choices=("path", "init", "show"), default="show", nargs="?")
 
@@ -296,6 +310,226 @@ class _JsonParser(_Parser):
         raise YTPError(message)
 
 
+def _human(message: object) -> None:
+    print(redact(str(message)))
+
+
+def _print_doctor(result: dict[str, Any]) -> None:
+    _human(f"YTP {result['ytp']} (Python {result['python']})")
+    engine = result["engine"]
+    health = engine["health"]
+    if health["status"] == "healthy":
+        _human(f"Engine: {engine['provider']} yt-dlp {health['version']}; local checks passed.")
+    elif health["status"] == "uninstalled":
+        _human("Engine: not installed yet.")
+    else:
+        _human(f"Engine: unavailable. {health['error']}")
+    for name, label in (("ffmpeg", "FFmpeg"), ("ffprobe", "ffprobe")):
+        tool = result["dependencies"][name]
+        if tool["available"]:
+            _human(f"{label}: {tool['version'] or 'available'} ({tool['path']})")
+        else:
+            _human(f"{label}: unavailable. {tool['error']}")
+    if result.get("uv_module_available"):
+        _human("Installer: uv is available in YTP's Python environment.")
+    elif result.get("uv"):
+        _human(f"Installer: uv is available at {result['uv']}.")
+    elif engine["provider"] == "managed":
+        _human("Installer: uv is unavailable; reinstall the ytpx package.")
+    config = result["config"]
+    _human(
+        f"Config: {config}"
+        if result["config_exists"]
+        else f"Config: defaults; optional file {config}"
+    )
+    _human(f"Data: {result['data_dir']}")
+    notes = [note for note in result["notes"] if note != health.get("error")]
+    if notes:
+        _human("Next steps:")
+        for note in notes:
+            _human(f"  {note}")
+
+
+def _print_engine_status(result: dict[str, Any]) -> None:
+    if result["provider"] == "system":
+        _human("Engine: system installation, managed by its external installer.")
+        _human(f"Executable: {result['executable']}")
+        _human("Executable health is not checked here; use 'ytp doctor'.")
+        return
+    current = result.get("current_manifest")
+    if result.get("current_error"):
+        _human(f"Current engine: unavailable. {result['current_error']}")
+    elif current:
+        _human(f"Current engine: managed yt-dlp {current['version']}.")
+    else:
+        _human("Engine: no managed engine selected; 'ytp engine install' prepares one.")
+    _human(f"Channel: {result['channel']}")
+    pin = result.get("pin")
+    _human(f"Pin: {pin}" if pin else "Pin: none")
+    if pin:
+        _human("Automatic updates: paused by the pin.")
+    elif result["auto_update"]:
+        hours = result["update_interval"] / 3600
+        _human(f"Automatic update checks: every {hours:g} hours during network operations.")
+    else:
+        _human("Automatic updates: disabled in configuration.")
+    previous = result.get("previous_manifest")
+    if previous:
+        _human(f"Previous selection: yt-dlp {previous['version']}.")
+    elif result.get("previous_error"):
+        _human(f"Previous selection: unavailable. {result['previous_error']}")
+    if result.get("last_error"):
+        _human(f"Last engine operation: {result['last_error']}")
+    _human(f"Engine storage: {result['home']}")
+    _human("Executable health is not checked here; use 'ytp doctor'.")
+
+
+def _print_locations(result: dict[str, Any]) -> None:
+    if "archive" in result:
+        _human(f"Archive: {result['archive']}")
+    if "destination" in result and result["destination"] != result.get("archive"):
+        _human(f"Destination: {result['destination']}")
+
+
+def _print_plan(result: dict[str, Any]) -> None:
+    _human("Plan only; no media downloaded or archive changes saved.")
+    _print_locations(result)
+    if result.get("recipe"):
+        _human(f"Selected recipe: {result['recipe']}")
+    if result.get("variant") and result["variant"] != result.get("recipe"):
+        _human(f"Selected variant: {result['variant']}")
+    if result.get("default_recipe"):
+        _human(f"Archive default recipe: {result['default_recipe']}")
+    discovery = result.get("discovery")
+    if discovery is not None:
+        completeness = "complete" if discovery.get("complete") else "partial"
+        _human(f"Fresh discovery: {len(discovery.get('items', []))} observations; {completeness}.")
+    else:
+        _human("Fresh discovery: not run; using stored work.")
+    if "projected_work" in result:
+        selected = result["projected_work"]
+        if selected is None:
+            _human("The next selection cannot be determined before adoption or repair recovery.")
+            selected = result.get("known_work", [])
+            label = "Stored work before recovery"
+        else:
+            label = "Selected items"
+    elif "known_work" in result:
+        selected, label = result["known_work"], "Stored selection"
+    elif "items" in result:
+        selected, label = result["items"], "Selected items"
+    else:
+        selected, label = (discovery or {}).get("items", []), "Observed items"
+    _human(f"{label}: {len(selected)}")
+    if result.get("stopped"):
+        _human(f"This run would stop: {result['stopped']}.")
+    for warning in result.get("projection_warnings", []):
+        _human(f"Preview limitation: {warning}")
+    for item in selected[:20]:
+        title = item.get("title") or item.get("id") or item.get("item_key") or "Untitled item"
+        key = item.get("item_key") or item.get("id")
+        detail = f" [{key}]" if key and key != title else ""
+        if item.get("repair_needed"):
+            detail += "; repair"
+        live = {"is_live": "live", "is_upcoming": "upcoming", "post_live": "still processing"}
+        if item.get("live_status") in live:
+            detail += f"; {live[item['live_status']]}; deferred"
+        _human(f"  {title}{detail}")
+        if item.get("output_stem"):
+            provisional = " (provisional)" if item.get("output_bound") is False else ""
+            _human(f"    Output stem: {item['output_stem']}{provisional}")
+    if len(selected) > 20:
+        _human(f"Showing 20 of {len(selected)} items; use --json for the full plan.")
+    if discovery:
+        for error in discovery.get("errors", []):
+            _human(f"Discovery: {error.get('message') or error.get('error_message') or error}")
+
+
+def _print_archive_status(result: dict[str, Any]) -> None:
+    counts = (
+        ", ".join(f"{count} {state}" for state, count in result["acquisitions"].items())
+        or "none yet"
+    )
+    _human(f"{result['items']} known items; acquisitions: {counts}.")
+    default_recipe = result.get("default_recipe", result.get("recipe"))
+    if default_recipe:
+        _human(f"Archive default recipe: {default_recipe}")
+    for recipe, states in result.get("acquisitions_by_recipe", {}).items():
+        description = ", ".join(f"{count} {state}" for state, count in states.items())
+        _human(f"  {recipe}: {description}")
+    unacquired = result.get("unacquired", {})
+    if any(unacquired.values()):
+        _human(
+            "Known items without an acquisition record: "
+            f"{unacquired.get('pending', 0)} pending; {unacquired.get('deferred', 0)} deferred."
+        )
+    _human(
+        f"{result['missing']} acquisitions with missing or damaged artifacts; "
+        f"{result['excluded']} excluded."
+    )
+    scan = result.get("last_scan")
+    if scan:
+        _human(
+            f"Last enumeration: {scan['observed_at']} "
+            f"({'finished' if scan['complete'] else 'partial'})."
+        )
+    last_run = result.get("last_run")
+    if last_run:
+        _human(
+            f"Last run: {last_run['status']} "
+            f"({last_run.get('finished_at') or last_run['started_at']})."
+        )
+        summary = last_run.get("summary") or {}
+        if summary.get("recipe"):
+            _human(f"  Recipe: {summary['recipe']}")
+        if summary.get("variant") and summary["variant"] != summary.get("recipe"):
+            _human(f"  Variant: {summary['variant']}")
+        if "planned" in summary:
+            _human(
+                f"  {summary.get('succeeded', 0)} acquired, {summary.get('failed', 0)} failed, "
+                f"{summary.get('deferred', 0)} deferred, "
+                f"{summary.get('policy_excluded', 0)} excluded by policy; "
+                f"{summary['planned']} planned."
+            )
+        if summary.get("stopped"):
+            _human(f"  Stopped: {summary['stopped']}.")
+        if last_run.get("summary_error"):
+            _human(f"  {last_run['summary_error']}")
+        for failure in summary.get("preparation_failures", []):
+            _human(
+                f"Preparation failed: {failure['item_key']} [{failure['recipe']}]; "
+                f"{failure['error_category']}; {failure['error_message']}"
+            )
+        preparation_total = summary.get("preparation_failures_total", 0)
+        if preparation_total > len(summary.get("preparation_failures", [])):
+            _human(
+                f"Showing {len(summary['preparation_failures'])} of "
+                f"{preparation_total} preparation failures from the last run."
+            )
+        if summary.get("preparation_failures"):
+            _human("Run 'ytp' from this archive to retry preparation during the next normal sync.")
+    for item in result.get("missing_items", []):
+        _human(f"Needs repair: {item['item_key']} [{item['recipe']}]")
+        artifacts = item.get("artifacts", [])
+        if not artifacts:
+            for problem in item.get("problems", []):
+                _human(f"  {problem}")
+        for artifact in artifacts:
+            problems = ", ".join(artifact.get("problems", [])) or artifact["state"]
+            _human(f"  {artifact['path']}: {problems}")
+    for exclusion in result.get("excluded_items", []):
+        _human(
+            f"Excluded: {exclusion['item_key']}; {exclusion['reason']} "
+            f"(since {exclusion['excluded_at']})"
+        )
+    for failure in result.get("failures", []):
+        recipe = f" [{failure['recipe']}]" if failure.get("recipe") else ""
+        _human(
+            f"{failure['item_key']}{recipe}: {failure['error_category']}; "
+            f"{failure['error_message']}"
+        )
+
+
 def _print_result(result: Any, machine: bool) -> None:
     if machine:
         print(json.dumps({"schema_version": 1, "result": result}, ensure_ascii=False, default=str))
@@ -307,12 +541,22 @@ def _print_result(result: Any, machine: bool) -> None:
     if not isinstance(result, dict):
         print(sanitize_text(str(result)))
         return
+    if "ytp" in result and "dependencies" in result and "engine" in result:
+        _print_doctor(result)
+        return
+    if "provider" in result and "home" in result:
+        _print_engine_status(result)
+        return
+    if "provider" in result and "version" in result and "generation" in result:
+        _human(f"Using {result['provider']} yt-dlp {result['version']}.")
+        return
     if result.get("plan"):
-        print("Plan only; no media downloaded.")
-    if "archive" in result:
-        print(f"Archive: {sanitize_text(str(result['archive']))}")
-    if "destination" in result:
-        print(f"Destination: {sanitize_text(str(result['destination']))}")
+        _print_plan(result)
+        return
+    _print_locations(result)
+    if "error" in result:
+        _human(f"Error: {result['error']}")
+        return
     if "planned" in result:
         print(
             f"{result['succeeded']} acquired, {result['failed']} failed, "
@@ -327,6 +571,8 @@ def _print_result(result: Any, machine: bool) -> None:
         for item in result.get("results", []):
             if item.get("error_message"):
                 print(redact(str(item["error_message"])))
+        if result.get("preparation_failures"):
+            _human("Run 'ytp' from this archive to retry preparation during the next normal sync.")
         for error in result.get("discovery_errors", []):
             print(
                 "Discovery: "
@@ -334,35 +580,7 @@ def _print_result(result: Any, machine: bool) -> None:
             )
         return
     if "acquisitions" in result:
-        counts = (
-            ", ".join(f"{count} {state}" for state, count in result["acquisitions"].items())
-            or "none yet"
-        )
-        print(f"{result['items']} known items; acquisitions: {counts}.")
-        print(
-            f"{result['missing']} acquisitions with missing or damaged artifacts; "
-            f"{result['excluded']} excluded."
-        )
-        scan = result.get("last_scan")
-        if scan:
-            print(
-                f"Last enumeration: {scan['observed_at']} "
-                f"({'finished' if scan['complete'] else 'partial'})."
-            )
-        for exclusion in result.get("excluded_items", []):
-            print(
-                redact(
-                    f"Excluded: {exclusion['item_key']}; {exclusion['reason']} "
-                    f"(since {exclusion['excluded_at']})"
-                )
-            )
-        for failure in result.get("failures", []):
-            print(
-                redact(
-                    f"{failure['item_key']}: {failure['error_category']} — "
-                    f"{failure['error_message']}"
-                )
-            )
+        _print_archive_status(result)
         return
     print(redact(json.dumps(result, ensure_ascii=False, indent=2, default=str)))
 
@@ -565,6 +783,7 @@ def main(argv: list[str] | None = None) -> int:
                     else None,
                     "dependencies": {name: asdict(tool) for name, tool in dependencies.items()},
                     "uv": shutil.which("uv"),
+                    "uv_module_available": importlib.util.find_spec("uv") is not None,
                     "authentication_profiles": sorted(settings.auth_profiles()),
                     "notes": [],
                 }
