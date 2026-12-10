@@ -92,7 +92,8 @@ def sidecar_path(event: dict) -> str | None:
     return f"{filename}.info.json"
 
 
-def _validate_existing_sidecar(path: Path, event: dict) -> None:
+def _validate_existing_sidecar(path: Path, event: dict) -> dict[str, Any]:
+    """Read bounded existing metadata and optionally check its item identity."""
     if not path.is_file():
         raise MetadataError("Existing information sidecar is not a regular file; preserved.")
     # A sidecar can be replaced after the path check. On POSIX, nonblocking
@@ -144,6 +145,7 @@ def _validate_existing_sidecar(path: Path, event: dict) -> None:
         raise MetadataIdentityError(
             "Existing information sidecar describes a different media identity; preserved."
         )
+    return metadata
 
 
 def write_sidecar(root: Path, event: dict) -> str | None:

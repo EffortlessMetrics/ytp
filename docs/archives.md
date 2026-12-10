@@ -77,6 +77,10 @@ Continuing without a source, or with `sync`, requires an existing marker and
 database. It never creates a replacement archive when either is missing. Check
 the path or mounted drive when that happens.
 
+Invalid saved manifest fields are reported before a mutating workflow changes
+the archive. The diagnostic names the field to inspect; the original manifest
+and database remain available for correction or restoration from a backup.
+
 ## Discovery and acquisition are separate
 
 A sync enumerates its configured source scopes before selecting downloads. It
@@ -123,6 +127,18 @@ reports fresh discovery separately; the preview does not commit that discovery.
 These plans can use the network and initialize the managed engine. They do not
 download media. `status` and `audit` need neither network discovery nor an engine
 installation.
+
+To preview only already known work without discovery, network access, or engine
+installation, use:
+
+```sh
+ytp retry ./archives/channel --plan --offline
+```
+
+Existing-archive previews take the archive lock and include interrupted running
+acquisitions that an actual retry would recover. They leave attempt history,
+files, and repair journals unchanged. Interrupted repairs still require the
+normal mutating recovery path before their remaining work can be planned.
 
 ## Identity, occurrences, and output variants
 
@@ -294,6 +310,8 @@ Generic item keys include their URL-derived suffix. Exclusion preserves existing
 files and observations. Restoring an exclusion does not erase a failed attempt;
 ordinary runs can retry it. Restoration does not authorize repair of previously
 acquired media, which still requires `--repair`.
+Both `exclude` and `restore` reject unknown item keys. Restoring an already
+restored, known item is harmless.
 
 ### Interrupted runs and repair preservation
 
@@ -333,6 +351,14 @@ ledger unchanged. Thumbnails, sidecars without media, and intermediate fragment
 files do not establish an original-media acquisition. `--recipe metadata` makes
 metadata-only adoption explicit.
 
+Information sidecars must be regular files containing a JSON object of at most
+16 MiB. Invalid or nonregular sidecars are skipped while other matching files
+continue to be indexed. The adoption result includes relative paths and error
+messages in `errors`, alongside the total `invalid` count; malformed JSON contents
+are not echoed in those diagnostics. A ledger must be a readable regular UTF-8
+file, optionally with a byte-order mark. Invalid explicit ledgers fail before
+archive creation. Named pipes cannot leave either read waiting for a writer.
+
 Both initial indexing and explicit `adopt` leave nested YTP archives under their
 own ownership, including files reached through an alias. For a known video
 source, files identified as audio-only by their extension or sidecar fields
@@ -371,6 +397,11 @@ YTP serializes cooperating archive writers and uses SQLite's rollback journal.
 Files and database changes are reconciled through recorded intent and recovery;
 they are not one atomic transaction. Programs invoked outside YTP do not honor
 its locks or update its state.
+
+The application's archive registry is a convenience for finding saved archives.
+A registration failure reports a warning without undoing a saved archive or
+discarding the command's result. Commands that name the archive path remain
+usable; `--all` requires a readable, valid registry.
 
 On POSIX, a private supervisor retains the archive and destination lock leases
 until the downloader's process group stops, including when the YTP caller is

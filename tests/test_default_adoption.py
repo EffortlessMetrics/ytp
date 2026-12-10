@@ -347,14 +347,14 @@ def test_explicit_unreadable_ledger_fails_before_adopting_sidecars(
         ledger.write_bytes(b"youtube alpha\n\xff")
     elif failure == "permission":
         ledger.write_text("youtube alpha\n", encoding="utf-8")
-        original_open = Path.open
+        original_open = os.open
 
-        def denied(path: Path, *args, **kwargs):
-            if path == ledger:
+        def denied(path, *args, **kwargs):
+            if Path(path) == ledger:
                 raise PermissionError("permission fixture")
             return original_open(path, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", denied)
+        monkeypatch.setattr("ytp.archive.os.open", denied)
 
     with pytest.raises(ArchiveError, match="Cannot read adoption ledger") as error:
         archive.adopt(ledger=ledger)

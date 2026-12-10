@@ -10,6 +10,7 @@ build/
 .coverage
 htmlcov/
 .ytp/
+development-data/
 *.part
 *.ytdl
 cookies*.txt

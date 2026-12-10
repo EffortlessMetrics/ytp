@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.0a5 (alpha)
+
+- Keep `config path` usable when the selected configuration is missing or invalid.
+- Return schema-1 JSON error documents for managed argument errors and user
+  interruption, preserving exit codes 2 and 130 and normal help/version output.
+- Continue batch sync/retry after an expected per-archive filesystem failure,
+  retaining failed outcomes and redacting their diagnostics.
+- Allow `retry PATH --plan --offline` to preview saved work without discovery,
+  engine startup, or archive-state changes. Include interrupted acquisitions in
+  saved-archive previews without mutating their recorded status.
+- Treat the archive registry as an advisory inventory. Preserve completed work
+  and report registration failures without replacing malformed registry files;
+  configured-root lookup can recover from manifests. Explicit `--all` rejects
+  an invalid inventory instead of silently returning no archives.
+- Reject nonregular sidecars and ledgers during adoption without blocking,
+  including files replaced at the read boundary. Preserve existing file bytes.
+- Validate persisted archive intent and repair-journal shape before recovery
+  writes, and reject restoring an unknown item instead of reporting success.
+- Share the engine installation deadline with subsequent metadata, capability,
+  and runtime probes. Preserve the previous selection on validation timeout.
+- Isolate disposable contributor configuration as well as application data, and
+  ignore the documented development directory in Git.
+
 ## 0.1.0a4 (alpha)
 
 - Apply the original-video evidence and nested-archive ownership checks to

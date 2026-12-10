@@ -20,11 +20,19 @@ external tools; install them when working on media conversion, probing, or
 integration tests that require them. `uv run ytp doctor` reports the local
 configuration and dependency state without installing the managed engine.
 
-For disposable manual work, select a separate application data directory:
+For disposable manual work, initialize a separate configuration and select a
+separate application data directory:
 
 ```bash
-uv run ytp --data-dir ./development-data doctor
+uv run ytp --config ./development-data/config.toml config init
+uv run ytp --config ./development-data/config.toml --data-dir ./development-data/data doctor
 ```
+
+Keep both options on subsequent development commands. `--data-dir` alone does
+not change which TOML configuration is loaded. The `development-data/` directory
+is ignored by Git; keep disposable archives and generated media there too.
+Run `config init` only once for that configuration, since it preserves existing
+files and reports an error instead of replacing them.
 
 Use temporary destinations and synthetic media for experiments. Do not commit
 cookies, authentication exports, private archive manifests, downloaded media,

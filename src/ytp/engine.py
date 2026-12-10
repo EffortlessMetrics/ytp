@@ -33,6 +33,7 @@ _SCHEMA = 1
 _STATE_SCHEMA = 2
 _UPDATE_TIMEOUT = 600
 _PROBE_TIMEOUT = 30
+_MIN_COMMAND_TIMEOUT = 0.1
 _GENERATION = re.compile(r"[0-9a-f]{32}\Z")
 _CHANNELS = {"stable", "nightly"}
 _REQUIRED_OPTIONS = (
@@ -89,7 +90,7 @@ def _run(
     try:
         result = run_capture(
             command,
-            timeout=max(0.1, timeout),
+            timeout=max(_MIN_COMMAND_TIMEOUT, timeout),
             env=env,
             cwd=cwd,
         )
@@ -323,7 +324,7 @@ class EngineManager:
             "--no-remote-components",
         )
         if probe:
-            observed = _valid_version(_run((*command, "--version")))
+            observed = _valid_version(self._probe((*command, "--version")))
             if Version(observed) != Version(manifest["version"]):
                 raise EngineError("Engine version differs from the installed generation manifest.")
         return Engine(command, manifest["version"], generation, "managed")
@@ -440,8 +441,8 @@ class EngineManager:
 
     def _uv(self, *args: str) -> str:
         remaining = _UPDATE_TIMEOUT if self._deadline is None else self._deadline - time.monotonic()
-        if remaining <= 0:
-            raise EngineError("Engine installation exceeded its time budget.")
+        if remaining < _MIN_COMMAND_TIMEOUT:
+            raise EngineError("Engine installation has insufficient time budget remaining.")
         try:
             return _run(
                 (*self._uv_command(), "--no-config", "--no-progress", "--color", "never", *args),
@@ -455,6 +456,16 @@ class EngineManager:
             raise EngineError(
                 certificate_diagnostic(str(error), system_certs=self.system_certs)
             ) from error
+
+    def _probe(self, command: tuple[str, ...]) -> str:
+        """Keep validation inside an active installation's remaining budget."""
+        timeout = _PROBE_TIMEOUT
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining < _MIN_COMMAND_TIMEOUT:
+                raise EngineError("Engine installation has insufficient time budget remaining.")
+            timeout = min(timeout, remaining)
+        return _run(command, timeout=timeout)
 
     def _build(self, version: str | None, channel: str) -> str:
         generation = uuid.uuid4().hex
@@ -489,7 +500,7 @@ class EngineManager:
             args.extend(("--prerelease-package", "yt-dlp=allow"))
         self._uv(*args)
         metadata = json.loads(
-            _run(
+            self._probe(
                 (
                     str(python),
                     "-I",
@@ -513,11 +524,11 @@ class EngineManager:
         if not base_prefix.is_relative_to(self.home / "python"):
             raise EngineError("Engine Python is not owned by YTP; refusing activation.")
         base = (str(python), "-I", "-m", "yt_dlp", "--ignore-config", "--no-plugin-dirs")
-        help_output = _run((*base, "--help"))
+        help_output = self._probe((*base, "--help"))
         missing = [option for option in _REQUIRED_OPTIONS if option not in help_output]
         if missing:
             raise EngineError(f"yt-dlp lacks required options: {', '.join(missing)}")
-        _run((str(deno), "--version"))
+        self._probe((str(deno), "--version"))
         manifest = {
             "schema": _SCHEMA,
             "generation": generation,
